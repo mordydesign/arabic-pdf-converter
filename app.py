@@ -113,7 +113,7 @@ def cors(resp):
         resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
         # Let the static frontend fetch the file as a blob and save it
         # itself; a plain cross-origin link silently fails on some phones.
-        resp.headers["Access-Control-Expose-Headers"] = "Content-Disposition"
+        resp.headers["Access-Control-Expose-Headers"] = "Content-Disposition, Content-Length"
     return resp
 
 
