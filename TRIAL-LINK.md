@@ -1,6 +1,6 @@
 # Converter trial link (free, temporary)
 
-- Live trial URL (health + index verified 2026-12-31 13:59 EET, still live since 11:05 EET restart; real-file design/editable convert verified 2026-12-30 17:20 EET on v2.0 build; earlier URLs died when background processes were terminated or the tunnel service restarted, and were replaced): https://k4zodn-ip-104-29-192-131-free.tunnelmole.net
+- Live trial URL (health + index verified 2026-12-31 18:43 EET after server+tunnel restart; real-file design/editable convert verified 2026-12-30 17:20 EET on v2.0 build; earlier URLs died when background processes were terminated or the tunnel service restarted, and were replaced): https://y1mmuf-ip-104-29-193-196-free.tunnelmole.net
 - Hosting: local Flask server (port 5057) exposed through a free Tunnelmole tunnel. No payment, no account.
 - Expiry: no fixed expiry date. The link lives only while both the Flask server and the tunnel process keep running on this machine; if either stops (restart, process kill, tunnel drop), the URL dies and a new random URL must be generated. Download tokens inside the app expire after 30 minutes.
 - Verified through the public link with Mohamed's real file `upload-4a974699.pdf`:

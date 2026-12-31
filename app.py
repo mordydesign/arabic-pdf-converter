@@ -81,10 +81,14 @@ def health():
 # is public and stateless apart from the 30-minute download token.
 @app.after_request
 def cors(resp):
-    if request.path.startswith("/api/") or request.path == "/health":
+    if (request.path.startswith("/api/") or request.path == "/health"
+            or request.path.startswith("/download/")):
         resp.headers["Access-Control-Allow-Origin"] = "*"
         resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
         resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        # Let the static frontend fetch the file as a blob and save it
+        # itself; a plain cross-origin link silently fails on some phones.
+        resp.headers["Access-Control-Expose-Headers"] = "Content-Disposition"
     return resp
 
 

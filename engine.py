@@ -323,7 +323,7 @@ def _cluster(vals, tol=4.0):
             out.append([v])
     return [sum(g)/len(g) for g in out]
 
-def _rect_grid(page):
+def _rect_grid(page, spans=None):
     """Fallback table detection for tables drawn as filled rectangles with
     thin filled borders (find_tables sees no ruled lines there). Returns
     grid edges, merged-cell spans, shading and per-cell span texts."""
@@ -387,7 +387,7 @@ def _rect_grid(page):
             for cc in range(c0, c1+1):
                 owner[(rr, cc)] = (r0, c0)
     cells, vertical = {}, set()
-    for s, dirv in _spans(page):
+    for s, dirv in (spans if spans is not None else _spans(page)):
         x0, y0, x1, y1 = s["bbox"]
         cx, cy = (x0+x1)/2, (y0+y1)/2
         if not (xs[0]-2 <= cx <= xs[-1]+2 and ys[0]-2 <= cy <= ys[-1]+2):
@@ -420,6 +420,146 @@ def _rect_grid(page):
     return {"bbox": pymupdf.Rect(xs[0], ys[0], xs[-1], ys[-1]), "xs": xs,
             "ys": ys, "merges": merges, "shade": shade, "cells": cells,
             "vertical": vertical}
+
+def _sample_color(page, x, y, pix=None):
+    pix = pix or page.get_pixmap(matrix=pymupdf.Matrix(2, 2))
+    px, py = int(x*2), int(y*2)
+    if 0 <= px < pix.width and 0 <= py < pix.height:
+        r, g, b = pix.pixel(px, py)[:3]
+        return f"{r:02X}{g:02X}{b:02X}"
+    return None
+
+def _cell_shade(page, x0, y0, x1, y1, pix=None):
+    """Cell background from several inset samples (never one point, which
+    can land on a glyph and turn the cell black)."""
+    pix = pix or page.get_pixmap(matrix=pymupdf.Matrix(2, 2))
+    pts = [(x0+5, y0+4), (x1-5, y0+4), (x0+5, y1-4), (x1-5, y1-4),
+           ((x0+x1)/2, y0+3), ((x0+x1)/2, y1-3),
+           (x0+4, (y0+y1)/2), (x1-4, (y0+y1)/2)]
+    vals = [c for c in (_sample_color(page, x, y, pix) for x, y in pts) if c]
+    if not vals:
+        return None
+    from collections import Counter
+    common = Counter(vals).most_common()
+    # ignore a lone dark glyph sample when lighter background samples exist
+    light = [(c, n) for c, n in common
+             if sum(int(c[i:i+2], 16) for i in (0, 2, 4)) > 180]
+    return (light or common)[0][0]
+
+def _ruled_grid(page, spans=None):
+    """Table detection from ruled lines (horizontal+vertical strokes).
+    Shared by Word/PowerPoint/Excel so all formats get the same table
+    strength even where find_tables is unavailable or misses the grid."""
+    horiz, vert = [], []
+    for dr in page.get_drawings():
+        for item in dr.get("items", []):
+            if item[0] == "l":
+                p1, p2 = item[1], item[2]
+                if abs(p1.y-p2.y) < 1.5 and abs(p2.x-p1.x) > 30:
+                    horiz.append((min(p1.x, p2.x), max(p1.x, p2.x), (p1.y+p2.y)/2))
+                elif abs(p1.x-p2.x) < 1.5 and abs(p2.y-p1.y) > 12:
+                    vert.append(((p1.x+p2.x)/2, min(p1.y, p2.y), max(p1.y, p2.y)))
+            elif item[0] == "re":
+                r = item[1]
+                if r.width > 30 and r.height < 3:
+                    horiz.append((r.x0, r.x1, (r.y0+r.y1)/2))
+                elif r.height > 12 and r.width < 3:
+                    vert.append(((r.x0+r.x1)/2, r.y0, r.y1))
+    if len(horiz) < 3 or len(vert) < 3:
+        return None
+    # dominant table = lines sharing the most common x/y extent
+    ys = _cluster([h[2] for h in horiz], tol=3.0)
+    xs = _cluster([v[0] for v in vert], tol=3.0)
+    # keep only edges that span most of the grid
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    ys = [y for y in ys if any(h[0] <= x0+6 and h[1] >= x1-6 and abs(h[2]-y) < 3 for h in horiz)]
+    xs = [x for x in xs if any(v[1] <= y0+6 and v[2] >= y1-6 and abs(v[0]-x) < 3 for v in vert)]
+    if len(xs) < 3 or len(ys) < 3:
+        return None
+    xs, ys = sorted(xs), sorted(ys)
+    # merged cells: interior edge missing across a cell span
+    merges = []
+    for ri in range(len(ys)-1):
+        for ci in range(len(xs)-1):
+            # vertical edge at xs[ci+1] present within this row?
+            if ci+1 < len(xs)-1 and not any(abs(v[0]-xs[ci+1]) < 3 and v[1] <= ys[ri]+4 and v[2] >= ys[ri+1]-4 for v in vert):
+                merges.append((ri, ci, ri, ci+1))
+            if ri+1 < len(ys)-1 and not any(abs(h[2]-ys[ri+1]) < 3 and h[0] <= xs[ci]+4 and h[1] >= xs[ci+1]-4 for h in horiz):
+                merges.append((ri, ci, ri+1, ci))
+    # normalize overlapping simple merges (keep maximal horizontal runs)
+    merges = sorted(set(merges))
+    kept = []
+    for m in merges:
+        if not any(not (m[2] < k[0] or k[2] < m[0] or m[3] < k[1] or k[3] < m[1]) for k in kept):
+            kept.append(m)
+    merges = kept
+    owner = {}
+    for r0, c0, r1, c1 in merges:
+        for rr in range(r0, r1+1):
+            for cc in range(c0, c1+1):
+                owner[(rr, cc)] = (r0, c0)
+    nrows, ncols = len(ys)-1, len(xs)-1
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(2, 2))
+    shade = {}
+    for rr in range(nrows):
+        for cc in range(ncols):
+            c = _cell_shade(page, xs[cc], ys[rr], xs[cc+1], ys[rr+1], pix)
+            if c:
+                shade[(rr, cc)] = c
+    cells, vertical = {}, set()
+    for s, dirv in (spans if spans is not None else _spans(page)):
+        bx0, by0, bx1, by1 = s["bbox"]
+        cx, cy = (bx0+bx1)/2, (by0+by1)/2
+        if not (xs[0]-2 <= cx <= xs[-1]+2 and ys[0]-2 <= cy <= ys[-1]+2):
+            continue
+        cc = next((i for i in range(ncols) if xs[i]-2 <= cx <= xs[i+1]+2), None)
+        rr = next((i for i in range(nrows) if ys[i]-2 <= cy <= ys[i+1]+2), None)
+        if cc is None or rr is None:
+            continue
+        key = owner.get((rr, cc), (rr, cc))
+        cells.setdefault(key, []).append((by0, -bx0, fix_arabic(s["text"]),
+                                          "Bold" in s["font"], s["size"],
+                                          _color_hex(s.get("color", 0))))
+        if abs(dirv[1]) > 0.5:
+            vertical.add(key)
+    if len(cells) < 3:
+        return None
+    return {"bbox": pymupdf.Rect(xs[0], ys[0], xs[-1], ys[-1]), "xs": xs,
+            "ys": ys, "merges": merges, "shade": shade, "cells": cells,
+            "vertical": vertical}
+
+def _any_grid(page, spans=None):
+    return _rect_grid(page, spans) or _ruled_grid(page, spans)
+
+def _outside_lines(page, spans, exclude_rects):
+    """Text lines outside tables, reading order, with style — titles and
+    headings must survive in every format, not only in Word."""
+    lines = {}
+    for s, dirv in spans:
+        r = pymupdf.Rect(s["bbox"])
+        cx, cy = (r.x0+r.x1)/2, (r.y0+r.y1)/2
+        if any(tr.x0-2 <= cx <= tr.x1+2 and tr.y0-2 <= cy <= tr.y1+2 for tr in exclude_rects):
+            continue
+        if abs(dirv[1]) > 0.5:
+            key = ("v", round(cx/8))
+        else:
+            key = ("h", round(r.y0/8))
+        lines.setdefault(key, []).append((s, dirv))
+    out = []
+    for key, parts in lines.items():
+        parts.sort(key=lambda x: -x[0]["bbox"][0])
+        txt = fix_arabic(" ".join(s["text"] for s, _ in parts))
+        if not txt:
+            continue
+        x0 = min(s["bbox"][0] for s, _ in parts); x1 = max(s["bbox"][2] for s, _ in parts)
+        y0 = min(s["bbox"][1] for s, _ in parts); y1 = max(s["bbox"][3] for s, _ in parts)
+        size = max(s["size"] for s, _ in parts)
+        out.append({"text": txt, "bbox": (x0, y0, x1, y1), "size": size,
+                    "bold": any("Bold" in s["font"] or s.get("flags", 0) & 16 for s, _ in parts),
+                    "italic": any("Italic" in s["font"] or "Oblique" in s["font"] or s.get("flags", 0) & 2 for s, _ in parts),
+                    "color": _color_hex(parts[0][0].get("color", 0)),
+                    "vertical": key[0] == "v"})
+    return sorted(out, key=lambda l: (l["bbox"][1], -l["bbox"][0]))
 
 def _render_rect_grid(d, g, report):
     nrows, ncols = len(g["ys"])-1, len(g["xs"])-1
@@ -564,7 +704,7 @@ def convert_editable(pdf_bytes, password="", pages=""):
             report["images"] += 1
             continue
         tables = []
-        grid = None if tables else _rect_grid(page)
+        grid = None if tables else _any_grid(page, _sp)
         table_rects = [pymupdf.Rect(t.bbox) for t in tables]
         if grid:
             table_rects.append(grid["bbox"])
@@ -713,142 +853,585 @@ def convert(pdf_bytes, mode, password="", pages=""):
     Document(io.BytesIO(docx))
     return docx, report
 
-# ---------- PowerPoint / Excel (format-accurate outputs) ----------
-def convert_pptx(pdf_bytes, password="", pages=""):
-    from pptx import Presentation
-    from pptx.util import Emu as PEmu, Pt as PPt
+# ---------- PowerPoint / Excel (same extraction strength as Word) ----------
+def _fit_font_size(text, size, box_w, scale=0.92):
+    """Shrink like Word design mode so substituted fonts never overflow."""
+    size = max(size * scale, 7)
+    est = _est_width(text, size)
+    if box_w and est > box_w * 1.12:
+        size *= box_w * 1.12 / est
+    return max(size, 7)
+
+def _pptx_set_run(run, text, size, bold, italic, color_hex, font=FONT):
+    from pptx.util import Pt as PPt
+    from pptx.dml.color import RGBColor as PRGB
+    run.text = text
+    f = run.font
+    f.size = PPt(size); f.bold = bold; f.italic = italic; f.name = font
+    c = (color_hex or "000000").rjust(6, "0")[-6:]
+    try:
+        f.color.rgb = PRGB(int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16))
+    except Exception:
+        pass
+    rPr = run._r.get_or_add_rPr()
+    for tag in ('a:latin', 'a:cs'):
+        el = rPr.find(qn(tag))
+        if el is None:
+            el = OxmlElement(tag); rPr.append(el)
+        el.set('typeface', font)
+
+def _pptx_textbox(slide, x, y, w, h, text, size, bold, italic, color,
+                  align_center=True, rotation=0, font=FONT):
+    from pptx.util import Emu as PEmu
+    from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
+    tb = slide.shapes.add_textbox(PEmu(int(x*EMU_PT)), PEmu(int(y*EMU_PT)),
+                                  PEmu(int(max(w, 10)*EMU_PT)),
+                                  PEmu(int(max(h, 10)*EMU_PT)))
+    tf = tb.text_frame
+    tf.word_wrap = False
+    tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
+    tf.vertical_anchor = MSO_ANCHOR.MIDDLE
+    p = tf.paragraphs[0]
+    p.alignment = PP_ALIGN.CENTER if align_center else (
+        PP_ALIGN.RIGHT if _is_arabic(text) else PP_ALIGN.LEFT)
+    _pptx_set_run(p.add_run(), text, size, bold, italic, color, font)
+    pPr = p._p.get_or_add_pPr(); pPr.set('rtl', '1' if _is_arabic(text) else '0')
+    if rotation:
+        tb.rotation = rotation
+    return tb
+
+def _pptx_native_table(slide, g, tx, ty, scale, report):
+    """Native editable PowerPoint table from the shared grid detection:
+    real cells, merges, shading, column widths and row heights."""
+    from pptx.util import Emu as PEmu
     from pptx.dml.color import RGBColor as PRGB
     from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
-    src=_open(pdf_bytes,password); idx=_page_indexes(pages,len(src))
-    prs=Presentation(); prs.slide_width=PEmu(int(src[idx[0]].rect.width*EMU_PT)); prs.slide_height=PEmu(int(src[idx[0]].rect.height*EMU_PT))
-    blank=prs.slide_layouts[6]; report={"pages":len(idx),"spans":0,"texts":[],"ocr_pages":[],"scanned_pages":[],"tables":0,"images":0,"format":"pptx"}
+    xs, ys = g["xs"], g["ys"]
+    nrows, ncols = len(ys)-1, len(xs)-1
+    row_h = [max(ys[r+1]-ys[r], 24) for r in range(nrows)]
+    shape = slide.shapes.add_table(
+        nrows, ncols,
+        PEmu(int(tx(xs[0])*EMU_PT)), PEmu(int(ty(ys[0])*EMU_PT)),
+        PEmu(int((xs[-1]-xs[0])*scale*EMU_PT)),
+        PEmu(int(sum(row_h)*scale*EMU_PT)))
+    table = shape.table
+    # remove default banding style emphasis
+    try:
+        table.first_row = False; table.horz_banding = False
+    except Exception:
+        pass
+    for ci in range(ncols):
+        table.columns[ci].width = PEmu(int((xs[ci+1]-xs[ci])*scale*EMU_PT))
+    for ri in range(nrows):
+        table.rows[ri].height = PEmu(int(row_h[ri]*scale*EMU_PT))
+    covered = set()
+    for r0, c0, r1, c1 in g["merges"]:
+        try:
+            table.cell(r0, c0).merge(table.cell(r1, c1))
+            for rr in range(r0, r1+1):
+                for cc in range(c0, c1+1):
+                    if (rr, cc) != (r0, c0):
+                        covered.add((rr, cc))
+        except Exception:
+            pass
+    for ri in range(nrows):
+        for ci in range(ncols):
+            if (ri, ci) in covered:
+                continue
+            cell = table.cell(ri, ci)
+            cell.margin_left = cell.margin_right = PEmu(int(3*EMU_PT))
+            cell.margin_top = cell.margin_bottom = PEmu(int(1*EMU_PT))
+            cell.vertical_anchor = MSO_ANCHOR.MIDDLE
+            # visible cell borders (default table style hides them in
+            # some renderers, so the grid looked borderless)
+            tcPr = cell._tc.get_or_add_tcPr()
+            for edge in ("a:lnL", "a:lnR", "a:lnT", "a:lnB"):
+                ln = OxmlElement(edge)
+                ln.set('w', '9525'); ln.set('cap', 'flat')
+                fill_el = OxmlElement('a:solidFill')
+                clr = OxmlElement('a:srgbClr'); clr.set('val', 'B8B2A2')
+                fill_el.append(clr); ln.append(fill_el)
+                tcPr.insert(0, ln)
+            fill = g["shade"].get((ri, ci))
+            if fill:
+                try:
+                    cell.fill.solid()
+                    cell.fill.fore_color.rgb = PRGB(
+                        int(fill[0:2], 16), int(fill[2:4], 16), int(fill[4:6], 16))
+                except Exception:
+                    pass
+            parts = sorted(g["cells"].get((ri, ci), []))
+            txt = " ".join(p[2] for p in parts).strip()
+            if not txt:
+                continue
+            report["texts"].append(txt)
+            span_w = xs[ci+1]-xs[ci]
+            for r0, c0, r1, c1 in g["merges"]:
+                if (r0, c0) == (ri, ci):
+                    span_w = xs[c1+1]-xs[c0]
+            size = _fit_font_size(txt, parts[0][4], span_w*scale, 0.9)
+            tf = cell.text_frame; tf.word_wrap = True
+            p = tf.paragraphs[0]; p.alignment = PP_ALIGN.CENTER
+            _pptx_set_run(p.add_run(), txt, size*scale if scale < 1 else size,
+                          any(p_[3] for p_ in parts), False,
+                          parts[0][5] if len(parts[0]) > 5 else "000000",
+                          VERT_FONT if (ri, ci) in g["vertical"] else FONT)
+            pPr = p._p.get_or_add_pPr(); pPr.set('rtl', '1')
+    report["tables"] += 1
+    return shape
+
+def convert_pptx(pdf_bytes, password="", pages="", mode="design"):
+    from pptx import Presentation
+    from pptx.util import Emu as PEmu
+    from pptx.dml.color import RGBColor as PRGB
+    from pptx.enum.shapes import MSO_SHAPE
+    src = _open(pdf_bytes, password); idx = _page_indexes(pages, len(src))
+    prs = Presentation()
+    W0, H0 = src[idx[0]].rect.width, src[idx[0]].rect.height
+    prs.slide_width = PEmu(int(W0*EMU_PT)); prs.slide_height = PEmu(int(H0*EMU_PT))
+    blank = prs.slide_layouts[6]
+    report = {"pages": len(idx), "spans": 0, "texts": [], "ocr_pages": [],
+              "scanned_pages": [], "tables": 0, "images": 0, "format": "pptx",
+              "mode": mode}
     for i in idx:
-        page=src[i]; spans,_=_page_spans(page,report); report["spans"]+=len(spans)
-        slide=prs.slides.add_slide(blank)
-        slide.shapes.add_picture(io.BytesIO(_text_free_png(page,spans)),0,0,width=prs.slide_width,height=prs.slide_height)
-        for s,dirv in spans:
-            t=fix_arabic(s["text"]); report["texts"].append(t)
-            x0,y0,x1,y1=s["bbox"]; w=max(x1-x0,20); h=max(y1-y0,12)
-            # widen box around centre so Arabic never clips/wraps
-            w=max(w,_est_width(t,s["size"])*1.25+10); x=(x0+x1)/2-w/2
-            tb=slide.shapes.add_textbox(PEmu(int(x*EMU_PT)),PEmu(int(y0*EMU_PT)),PEmu(int(w*EMU_PT)),PEmu(int((h+8)*EMU_PT)))
-            tf=tb.text_frame; tf.word_wrap=False; tf.margin_left=tf.margin_right=tf.margin_top=tf.margin_bottom=0
-            tf.vertical_anchor=MSO_ANCHOR.MIDDLE
-            p=tf.paragraphs[0]; p.alignment=PP_ALIGN.CENTER
-            run=p.add_run(); run.text=t; f=run.font; f.size=PPt(max(s["size"]*0.92,8)); f.bold="Bold" in s["font"]; f.name=FONT
-            c=_color_hex(s.get("color",0)); f.color.rgb=PRGB(int(c[0:2],16),int(c[2:4],16),int(c[4:6],16))
-            # RTL paragraph + complex-script font
-            pPr=p._pPr if p._pPr is not None else p.get_or_add_pPr(); pPr.set('rtl','1')
-            rPr=run._r.get_or_add_rPr()
-            for tag in ('a:latin','a:cs'):
-                el=rPr.find(qn(tag))
-                if el is None:
-                    el=OxmlElement(tag); rPr.append(el)
-                el.set('typeface',FONT)
-            if abs(dirv[1])>0.5: tb.rotation=270
-    out=io.BytesIO(); prs.save(out); return out.getvalue(),report
+        page = src[i]
+        spans, is_ocr = _page_spans(page, report)
+        report["spans"] += len(spans)
+        slide = prs.slides.add_slide(blank)
+        # uniform fit for mixed page sizes (never stretch/distort)
+        scale = min(W0/page.rect.width, H0/page.rect.height)
+        ox = (W0 - page.rect.width*scale)/2
+        oy = (H0 - page.rect.height*scale)/2
+        tx = lambda x: ox + x*scale
+        ty = lambda y: oy + y*scale
+        if mode != "editable":
+            slide.shapes.add_picture(
+                io.BytesIO(_text_free_png(page, spans)),
+                PEmu(int(ox*EMU_PT)), PEmu(int(oy*EMU_PT)),
+                width=PEmu(int(page.rect.width*scale*EMU_PT)),
+                height=PEmu(int(page.rect.height*scale*EMU_PT)))
+            for s, dirv in spans:
+                t = fix_arabic(s["text"]); report["texts"].append(t)
+                x0, y0, x1, y1 = s["bbox"]
+                bold = "Bold" in s["font"] or s.get("flags", 0) & 16
+                italic = "Italic" in s["font"] or s.get("flags", 0) & 2
+                color = _color_hex(s.get("color", 0))
+                if abs(dirv[1]) > 0.5:
+                    # vertical side title in its filled column, like Word
+                    cx, colw = (x0+x1)/2, max(x1-x0, 30)
+                    for dr in page.get_drawings():
+                        r = dr["rect"]
+                        if dr.get("fill") and r.x0 <= cx <= r.x1 and \
+                                r.y0 <= (y0+y1)/2 <= r.y1 and 20 < r.width < 120 \
+                                and r.height > (y1-y0) and r.width > colw:
+                            cx, colw = (r.x0+r.x1)/2, r.width
+                    size = min(s["size"]*0.92, colw*0.55)*scale
+                    _pptx_textbox(slide, tx(cx)-(y1-y0)*scale/2,
+                                  ty((y0+y1)/2)-colw*scale/2,
+                                  (y1-y0+30)*scale, colw*scale, t, size,
+                                  bold, italic, color, rotation=270,
+                                  font=VERT_FONT)
+                else:
+                    w = max((x1-x0), _est_width(t, s["size"])*1.1+8)
+                    size = _fit_font_size(t, s["size"], w, 0.92)*scale
+                    _pptx_textbox(slide, tx((x0+x1)/2)-w*scale/2, ty(y0),
+                                  w*scale, (y1-y0+8)*scale, t, size,
+                                  bold, italic, color)
+        else:
+            # Editable: native shapes, images, tables and line text —
+            # the PowerPoint twin of Word editable mode.
+            bg = _sample_color(page, 6, 6)
+            if bg and bg.upper() != "FFFFFF":
+                try:
+                    fill = slide.background.fill
+                    fill.solid()
+                    fill.fore_color.rgb = PRGB(int(bg[0:2], 16),
+                                               int(bg[2:4], 16),
+                                               int(bg[4:6], 16))
+                except Exception:
+                    pass
+            grid = None if is_ocr else _any_grid(page, spans)
+            tables = []
+            if not grid and not is_ocr:
+                try:
+                    tables = page.find_tables().tables
+                except Exception:
+                    tables = []
+            exclude = []
+            if grid:
+                exclude.append(grid["bbox"])
+            exclude += [pymupdf.Rect(t.bbox) for t in tables]
+            # filled shapes (title boxes, bands) as native rectangles
+            for dr in page.get_drawings():
+                r = dr["rect"]
+                if not dr.get("fill") or r.width < 24 or r.height < 10:
+                    continue
+                if r.get_area() > 0.92*page.rect.width*page.rect.height:
+                    continue
+                if any(r.intersects(tr) and (r & tr).get_area() > 0.6*r.get_area()
+                       for tr in exclude):
+                    continue
+                try:
+                    shp = slide.shapes.add_shape(
+                        MSO_SHAPE.RECTANGLE, PEmu(int(tx(r.x0)*EMU_PT)),
+                        PEmu(int(ty(r.y0)*EMU_PT)),
+                        PEmu(int(r.width*scale*EMU_PT)),
+                        PEmu(int(r.height*scale*EMU_PT)))
+                    f = dr["fill"]
+                    shp.fill.solid()
+                    shp.fill.fore_color.rgb = PRGB(
+                        int(f[0]*255), int(f[1]*255), int(f[2]*255))
+                    shp.line.fill.background()
+                    shp.shadow.inherit = False
+                except Exception:
+                    pass
+            # real images in place
+            for img in page.get_image_info(xrefs=True):
+                r = pymupdf.Rect(img["bbox"])
+                if r.width < 40 or r.height < 40 or not img.get("xref"):
+                    continue
+                if r.get_area() > 0.5*page.rect.width*page.rect.height:
+                    continue
+                try:
+                    pix = pymupdf.Pixmap(src, img["xref"])
+                    if pix.n > 4:
+                        pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+                    slide.shapes.add_picture(
+                        io.BytesIO(pix.tobytes("png")),
+                        PEmu(int(tx(r.x0)*EMU_PT)), PEmu(int(ty(r.y0)*EMU_PT)),
+                        width=PEmu(int(r.width*scale*EMU_PT)),
+                        height=PEmu(int(r.height*scale*EMU_PT)))
+                    report["images"] += 1
+                except Exception:
+                    pass
+            if grid:
+                _pptx_native_table(slide, grid, tx, ty, scale, report)
+            for t in tables:
+                # ruled table via shared grid shape
+                xs = sorted({round(c[0], 1) for row in t.rows for c in row.cells if c} |
+                            {round(c[2], 1) for row in t.rows for c in row.cells if c})
+                ys = sorted({round(c[1], 1) for row in t.rows for c in row.cells if c} |
+                            {round(c[3], 1) for row in t.rows for c in row.cells if c})
+                g = {"xs": xs, "ys": ys, "merges": [], "shade": {},
+                     "cells": {}, "vertical": set()}
+                pix = page.get_pixmap(matrix=pymupdf.Matrix(2, 2))
+                for ri in range(len(ys)-1):
+                    for ci in range(len(xs)-1):
+                        c = _cell_shade(page, xs[ci], ys[ri], xs[ci+1], ys[ri+1], pix)
+                        if c:
+                            g["shade"][(ri, ci)] = c
+                for s, dirv in spans:
+                    cx = (s["bbox"][0]+s["bbox"][2])/2
+                    cy = (s["bbox"][1]+s["bbox"][3])/2
+                    ci = next((k for k in range(len(xs)-1)
+                               if xs[k]-2 <= cx <= xs[k+1]+2), None)
+                    ri = next((k for k in range(len(ys)-1)
+                               if ys[k]-2 <= cy <= ys[k+1]+2), None)
+                    if ci is None or ri is None:
+                        continue
+                    g["cells"].setdefault((ri, ci), []).append(
+                        (s["bbox"][1], -s["bbox"][0], fix_arabic(s["text"]),
+                         "Bold" in s["font"], s["size"],
+                         _color_hex(s.get("color", 0))))
+                _pptx_native_table(slide, g, tx, ty, scale, report)
+            for line in _outside_lines(page, spans, exclude):
+                report["texts"].append(line["text"])
+                x0, y0, x1, y1 = line["bbox"]
+                if line["vertical"]:
+                    _pptx_textbox(slide, tx((x0+x1)/2)-(y1-y0)*scale/2,
+                                  ty((y0+y1)/2)-20*scale, (y1-y0+30)*scale,
+                                  40*scale, line["text"],
+                                  min(line["size"]*0.92, 30)*scale,
+                                  line["bold"], line["italic"], line["color"],
+                                  rotation=270, font=VERT_FONT)
+                else:
+                    w = max(x1-x0, _est_width(line["text"], line["size"])*1.1+8)
+                    size = _fit_font_size(line["text"], line["size"], w, 0.95)*scale
+                    _pptx_textbox(slide, tx((x0+x1)/2)-w*scale/2, ty(y0),
+                                  w*scale, (y1-y0+8)*scale, line["text"],
+                                  size, line["bold"], line["italic"],
+                                  line["color"])
+        # speaker notes: full repaired page text (searchable, accessible)
+        try:
+            notes = slide.notes_slide.notes_text_frame
+            notes.text = "\n".join(
+                l["text"] for l in _outside_lines(page, spans, []))
+        except Exception:
+            pass
+    out = io.BytesIO(); prs.save(out); return out.getvalue(), report
+
+_AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+
+def _typed_value(t):
+    """Excel typed value: Arabic-Indic/Western numbers, percent, dates.
+    Returns (value, number_format). Text stays exact otherwise."""
+    s = (t or "").strip()
+    if not s:
+        return t, None
+    norm = s.translate(_AR_DIGITS).replace("٫", ".").replace("٬", ",")
+    core = norm.replace(",", "").replace("٪", "%").replace(" ", "")
+    try:
+        if core.endswith("%"):
+            return float(core[:-1])/100, '0.00%'
+        if re.fullmatch(r"-?\d+", core):
+            return int(core), '#,##0'
+        if re.fullmatch(r"-?\d+\.\d+", core):
+            return float(core), '#,##0.00'
+    except Exception:
+        pass
+    m = re.fullmatch(r"(\d{1,2})[/-](\d{1,2})[/-](\d{4})", norm)
+    if m:
+        try:
+            import datetime
+            return datetime.date(int(m.group(3)), int(m.group(2)),
+                                 int(m.group(1))), 'yyyy-mm-dd'
+        except Exception:
+            pass
+    return t, None
 
 def _cell_value(t):
-    s=(t or "").strip().replace(",","").replace("٪","%")
-    try:
-        if s.endswith("%"): return float(s[:-1])/100
-        return int(s) if re.fullmatch(r"-?\d+",s) else float(s)
-    except Exception: return t
+    return _typed_value(t)[0]
 
-def convert_xlsx(pdf_bytes, password="", pages=""):
+def convert_xlsx(pdf_bytes, password="", pages="", mode="editable"):
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
     from openpyxl.utils import get_column_letter
-    src=_open(pdf_bytes,password); idx=_page_indexes(pages,len(src))
-    wb=Workbook(); wb.remove(wb.active)
-    report={"pages":len(idx),"tables":0,"texts":[],"ocr_pages":[],"scanned_pages":[],"images":0,"format":"xlsx","cells":0}
-    thin=Border(*[Side(style="thin",color="D8D2C2")]*4)
-    for n,i in enumerate(idx):
-        page=src[i]; ws=wb.create_sheet(f"صفحة {i+1}"[:31]); ws.sheet_view.rightToLeft=True
-        grid=_rect_grid(page)
-        tables=[]
-        try: tables=page.find_tables().tables
-        except Exception: pass
+    from openpyxl.drawing.image import Image as XLImage
+    src = _open(pdf_bytes, password); idx = _page_indexes(pages, len(src))
+    wb = Workbook(); wb.remove(wb.active)
+    report = {"pages": len(idx), "tables": 0, "texts": [], "ocr_pages": [],
+              "scanned_pages": [], "images": 0, "format": "xlsx", "cells": 0,
+              "mode": mode}
+    thin = Border(*[Side(style="thin", color="D8D2C2")]*4)
+    for n, i in enumerate(idx):
+        page = src[i]
+        spans, is_ocr = _page_spans(page, report)
+        ws = wb.create_sheet(f"صفحة {i+1}"[:31])
+        ws.sheet_view.rightToLeft = True
+        ws.sheet_properties.tabColor = "217346"
+        ws.page_setup.orientation = "landscape" if page.rect.width > page.rect.height else "portrait"
+        ws.page_setup.fitToWidth = 1; ws.page_setup.fitToHeight = 0
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+        ws.print_options.horizontalCentered = True
+        grid = None if is_ocr else _any_grid(page, spans)
+        tables = []
+        if not grid and not is_ocr:
+            try:
+                tables = page.find_tables().tables
+            except Exception:
+                tables = []
+        exclude = []
         if grid:
-            report["tables"]+=1; xs,ys=grid["xs"],grid["ys"]
-            for c in range(len(xs)-1): ws.column_dimensions[get_column_letter(c+1)].width=max((xs[c+1]-xs[c])/7,6)
-            for r in range(len(ys)-1): ws.row_dimensions[r+1].height=max((ys[r+1]-ys[r])*0.9,18)
-            for (r,c),fill in grid["shade"].items():
-                cell=ws.cell(row=r+1,column=c+1)
-                if fill and fill.upper()!="FFFFFF": cell.fill=PatternFill("solid",fgColor=fill)
-                cell.border=thin; cell.alignment=Alignment(horizontal="center",vertical="center",wrap_text=True)
-            for r0,c0,r1,c1 in grid["merges"]:
-                if (r1,c1)!=(r0,c0):
-                    try: ws.merge_cells(start_row=r0+1,start_column=c0+1,end_row=r1+1,end_column=c1+1)
-                    except Exception: pass
-            for (r,c),parts in grid["cells"].items():
-                parts.sort(); txt=" ".join(p[2] for p in parts).strip()
-                if not txt: continue
-                report["texts"].append(txt); report["cells"]+=1
-                cell=ws.cell(row=r+1,column=c+1); cell.value=_cell_value(txt)
-                if isinstance(cell.value,float) and txt.strip().endswith(("٪","%")): cell.number_format='0.00%'
-                cell.font=Font(name=FONT,size=min(max(parts[0][4]*0.8,11),20),bold=any(p[3] for p in parts),color=parts[0][5] if len(parts[0])>5 else "000000")
-                cell.alignment=Alignment(horizontal="center",vertical="center",wrap_text=True); cell.border=thin
-            ws.freeze_panes="A2"; ws.sheet_properties.pageSetUpPr.fitToPage=True
-            ws.page_setup.orientation="landscape" if page.rect.width>page.rect.height else "portrait"; ws.page_setup.fitToWidth=1; ws.page_setup.fitToHeight=0
-            continue
-        if tables:
-            row0=1; spans_all,_=_page_spans(page,report)
+            exclude.append(grid["bbox"])
+        exclude += [pymupdf.Rect(t.bbox) for t in tables]
+        outside = _outside_lines(page, spans, exclude)
+        # titles above the table keep their rows; notes below follow it
+        table_top = min([r.y0 for r in exclude], default=10**9)
+        table_bottom = max([r.y1 for r in exclude], default=-1)
+        above = [l for l in outside if l["bbox"][1] < table_top]
+        below = [l for l in outside if l["bbox"][1] >= table_bottom] if exclude else []
+        ncols_hint = (len(grid["xs"])-1) if grid else (
+            max([t.col_count for t in tables], default=1))
+        row = 1
+        def write_outside(lines, row):
+            for line in lines:
+                report["texts"].append(line["text"]); report["cells"] += 1
+                cell = ws.cell(row=row, column=1); cell.value = line["text"]
+                cell.font = Font(name=FONT,
+                                 size=min(max(line["size"], 11), 22),
+                                 bold=line["bold"] or line["size"] >= 15,
+                                 italic=line["italic"], color=line["color"])
+                cell.alignment = Alignment(horizontal="right",
+                                           vertical="center", wrap_text=True)
+                if ncols_hint > 1:
+                    try:
+                        ws.merge_cells(start_row=row, start_column=1,
+                                       end_row=row, end_column=ncols_hint)
+                    except Exception:
+                        pass
+                ws.row_dimensions[row].height = max(line["size"]*1.6, 22)
+                row += 1
+            return row
+        if exclude:
+            row = write_outside(above, row)
+        header_row = row
+        if grid:
+            report["tables"] += 1
+            xs, ys = grid["xs"], grid["ys"]
+            for c in range(len(xs)-1):
+                ws.column_dimensions[get_column_letter(c+1)].width = max((xs[c+1]-xs[c])/7, 6)
+            for r in range(len(ys)-1):
+                ws.row_dimensions[row+r].height = max((ys[r+1]-ys[r])*0.9, 18)
+            for (r, c), fill in grid["shade"].items():
+                cell = ws.cell(row=row+r, column=c+1)
+                if fill and fill.upper() != "FFFFFF":
+                    cell.fill = PatternFill("solid", fgColor=fill)
+                cell.border = thin
+                cell.alignment = Alignment(horizontal="center",
+                                           vertical="center", wrap_text=True)
+            for r0, c0, r1, c1 in grid["merges"]:
+                if (r1, c1) != (r0, c0):
+                    try:
+                        ws.merge_cells(start_row=row+r0, start_column=c0+1,
+                                       end_row=row+r1, end_column=c1+1)
+                    except Exception:
+                        pass
+            for (r, c), parts in grid["cells"].items():
+                parts.sort()
+                txt = " ".join(p[2] for p in parts).strip()
+                if not txt:
+                    continue
+                report["texts"].append(txt); report["cells"] += 1
+                cell = ws.cell(row=row+r, column=c+1)
+                cell.value, fmt = _typed_value(txt)
+                if fmt:
+                    cell.number_format = fmt
+                cell.font = Font(
+                    name=VERT_FONT if (r, c) in grid["vertical"] else FONT,
+                    size=min(max(parts[0][4]*0.8, 11), 20),
+                    bold=any(p[3] for p in parts),
+                    color=parts[0][5] if len(parts[0]) > 5 else "000000")
+                cell.alignment = Alignment(
+                    horizontal="center", vertical="center", wrap_text=True,
+                    text_rotation=255 if (r, c) in grid["vertical"] else 0)
+                cell.border = thin
+            last = row + len(ys) - 2
+            ws.freeze_panes = ws.cell(row=header_row+1, column=1).coordinate
+            ws.auto_filter.ref = (f"A{header_row}:"
+                                  f"{get_column_letter(len(xs)-1)}{last}")
+            ws.print_title_rows = f"{header_row}:{header_row}"
+            ws.print_area = f"A1:{get_column_letter(len(xs)-1)}{max(last, row)}"
+            row = last + 2
+        elif tables:
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(2, 2))
             for t in tables:
-                report["tables"]+=1
-                # geometry + real spans (extract() reverses Arabic glyphs)
-                celltxt={}
-                for ri,row in enumerate(t.rows):
-                    for ci,bbox in enumerate(row.cells):
-                        if not bbox: continue
-                        parts=[]
-                        for sp,_d in spans_all:
-                            cx=(sp["bbox"][0]+sp["bbox"][2])/2; cy=(sp["bbox"][1]+sp["bbox"][3])/2
-                            if bbox[0]-2<=cx<=bbox[2]+2 and bbox[1]-2<=cy<=bbox[3]+2:
-                                parts.append((sp["bbox"][1],-sp["bbox"][0],fix_arabic(sp["text"]),"Bold" in sp["font"],sp["size"],_color_hex(sp.get("color",0))))
-                        parts.sort(); celltxt[(ri,ci)]=parts
+                report["tables"] += 1
+                celltxt = {}
+                for ri, trow in enumerate(t.rows):
+                    for ci, bbox in enumerate(trow.cells):
+                        if not bbox:
+                            continue
+                        parts = []
+                        for sp, _d in spans:
+                            cx = (sp["bbox"][0]+sp["bbox"][2])/2
+                            cy = (sp["bbox"][1]+sp["bbox"][3])/2
+                            if bbox[0]-2 <= cx <= bbox[2]+2 and bbox[1]-2 <= cy <= bbox[3]+2:
+                                parts.append((sp["bbox"][1], -sp["bbox"][0],
+                                              fix_arabic(sp["text"]),
+                                              "Bold" in sp["font"], sp["size"],
+                                              _color_hex(sp.get("color", 0))))
+                        parts.sort(); celltxt[(ri, ci)] = parts
                 for ci in range(t.col_count):
-                    w=t.rows[0].cells[ci][2]-t.rows[0].cells[ci][0]
-                    ws.column_dimensions[get_column_letter(ci+1)].width=max(w/7,12)
+                    cells_ci = [t.rows[r].cells[ci] for r in range(t.row_count)
+                                if t.rows[r].cells[ci]]
+                    w = max([c[2]-c[0] for c in cells_ci], default=84)
+                    ws.column_dimensions[get_column_letter(ci+1)].width = max(w/7, 12)
                 for ri in range(t.row_count):
                     for ci in range(t.col_count):
-                        parts=celltxt.get((ri,ci),[]); txt=" ".join(x[2] for x in parts).strip()
-                        # Arabic-Indic digits -> numeric value
-                        txt_num=txt  # Arabic-Indic digits keep exact displayed form (extraction order is visual)
-                        if txt: report["texts"].append(txt); report["cells"]+=1
-                        cell=ws.cell(row=row0+ri,column=ci+1); cell.value=_cell_value(txt_num); cell.border=thin
-                        cell.font=Font(name=FONT,size=12,bold=(ri==0 or any(x[3] for x in parts)),color="FFFFFF" if ri==0 else (parts[0][5] if parts else "000000"))
-                        cell.alignment=Alignment(horizontal="center",vertical="center",wrap_text=True)
-                        if ri==0: cell.fill=PatternFill("solid",fgColor="155EEF")
-                    ws.row_dimensions[row0+ri].height=26
-                row0+=t.row_count+2
-            ws.freeze_panes="A2"; continue
-        # no table: preserve reading order lines in one wide RTL column + note
-        spans,_=_page_spans(page,report); ws.column_dimensions["A"].width=110
-        lines={}
-        for s,_d in spans: lines.setdefault(round(s["bbox"][1]/8),[]).append(s)
-        r=1
-        for k in sorted(lines):
-            txt=fix_arabic(" ".join(s["text"] for s in sorted(lines[k],key=lambda s:-s["bbox"][0])))
-            if not txt: continue
-            report["texts"].append(txt); report["cells"]+=1
-            cell=ws.cell(row=r,column=1); cell.value=txt
-            cell.font=Font(name=FONT,size=min(max(max(s["size"] for s in lines[k]),11),20),bold=any("Bold" in s["font"] for s in lines[k]))
-            cell.alignment=Alignment(horizontal="right",vertical="center",wrap_text=True); ws.row_dimensions[r].height=26; r+=1
-        report.setdefault("warnings",[]).append(f"صفحة {i+1}: لا جدول مكتشف، حُفظ النص سطرًا سطرًا")
-    out=io.BytesIO(); wb.save(out); return out.getvalue(),report
+                        parts = celltxt.get((ri, ci), [])
+                        txt = " ".join(x[2] for x in parts).strip()
+                        if txt:
+                            report["texts"].append(txt); report["cells"] += 1
+                        cell = ws.cell(row=row+ri, column=ci+1)
+                        cell.value, fmt = _typed_value(txt)
+                        if fmt:
+                            cell.number_format = fmt
+                        cell.border = thin
+                        cell.font = Font(
+                            name=FONT, size=12,
+                            bold=(ri == 0 or any(x[3] for x in parts)),
+                            color=parts[0][5] if parts else "000000")
+                        cell.alignment = Alignment(horizontal="center",
+                                                   vertical="center",
+                                                   wrap_text=True)
+                        bbox = t.rows[ri].cells[ci]
+                        if bbox:
+                            shade = _cell_shade(
+                                page, bbox[0], bbox[1], bbox[2], bbox[3], pix)
+                            if shade and shade.upper() != "FFFFFF":
+                                cell.fill = PatternFill("solid", fgColor=shade)
+                    ws.row_dimensions[row+ri].height = 26
+                last = row + t.row_count - 1
+                ws.freeze_panes = ws.cell(row=row+1, column=1).coordinate
+                ws.auto_filter.ref = (f"A{row}:"
+                                      f"{get_column_letter(t.col_count)}{last}")
+                ws.print_title_rows = f"{row}:{row}"
+                row = last + 2
+        else:
+            # no table: full reading-order lines, styled, one wide column
+            ws.column_dimensions["A"].width = 110
+            row = write_outside(outside, row)
+            report.setdefault("warnings", []).append(
+                f"صفحة {i+1}: لا جدول مكتشف، حُفظ النص سطرًا سطرًا")
+            row += 1
+        if exclude and below:
+            row = write_outside(below, row)
+        # real images anchored near their page position
+        for img in page.get_image_info(xrefs=True):
+            r = pymupdf.Rect(img["bbox"])
+            if r.width < 40 or r.height < 40 or not img.get("xref"):
+                continue
+            if r.get_area() > 0.5*page.rect.width*page.rect.height:
+                continue
+            try:
+                pix = pymupdf.Pixmap(src, img["xref"])
+                if pix.n > 4:
+                    pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+                xl = XLImage(io.BytesIO(pix.tobytes("png")))
+                xl.width = int(min(r.width, 420)); xl.height = int(
+                    xl.width * r.height / max(r.width, 1))
+                col = 1
+                if grid:
+                    col = next((k+1 for k in range(len(grid["xs"])-1)
+                                if grid["xs"][k] <= r.x0 <= grid["xs"][k+1]), 1)
+                ws.add_image(xl, f"{get_column_letter(col)}{row}")
+                ws.row_dimensions[row].height = max(xl.height*0.75, 30)
+                report["images"] += 1
+                row += 1
+            except Exception:
+                pass
+        if mode == "design":
+            # design twin: full page as a reference sheet, like Word design
+            ds = wb.create_sheet(f"تصميم {i+1}"[:31])
+            ds.sheet_view.rightToLeft = True
+            ds.sheet_properties.tabColor = "B7791F"
+            png = page.get_pixmap(matrix=pymupdf.Matrix(1.6, 1.6)).tobytes("png")
+            xl = XLImage(io.BytesIO(png))
+            xl.width = int(min(page.rect.width*1.4, 1100))
+            xl.height = int(xl.width*page.rect.height/page.rect.width)
+            ds.add_image(xl, "A1")
+            ds.column_dimensions["A"].width = 160
+    out = io.BytesIO(); wb.save(out); return out.getvalue(), report
 
 def convert_format(pdf_bytes, fmt="word", mode="design", password="", pages=""):
-    fmt=(fmt or "word").lower()
-    if fmt in ("word","docx"):
-        data,report=convert(pdf_bytes,mode,password=password,pages=pages); report["format"]="word"; return data,report,"docx"
-    info=analyze(pdf_bytes,password,pages)
-    fn=convert_pptx if fmt in ("powerpoint","pptx") else convert_xlsx if fmt in ("excel","xlsx") else None
-    if fn is None: raise ValueError("صيغة غير مدعومة")
-    data,report=fn(pdf_bytes,password=password,pages=pages); report.update(info)
-    report.setdefault("warnings",[])
-    if report.get("ocr_pages"): report["warnings"].append("صفحات قُرئت بـOCR (راجع الأرقام والأسماء): "+"، ".join(map(str,report["ocr_pages"])))
+    fmt = (fmt or "word").lower()
+    if fmt in ("word", "docx"):
+        data, report = convert(pdf_bytes, mode, password=password, pages=pages)
+        report["format"] = "word"; return data, report, "docx"
+    info = analyze(pdf_bytes, password, pages)
+    if fmt in ("powerpoint", "pptx"):
+        data, report = convert_pptx(pdf_bytes, password=password,
+                                    pages=pages, mode=mode)
+        ext = "pptx"
+    elif fmt in ("excel", "xlsx"):
+        data, report = convert_xlsx(pdf_bytes, password=password,
+                                    pages=pages, mode=mode)
+        ext = "xlsx"
+    else:
+        raise ValueError("صيغة غير مدعومة")
+    report.update(info)
+    report.setdefault("warnings", [])
+    if report.get("ocr_pages"):
+        report["warnings"].append(
+            "صفحات قُرئت بـOCR (راجع الأرقام والأسماء): " +
+            "، ".join(map(str, report["ocr_pages"])))
+    if report.get("scanned_pages"):
+        report["warnings"].append(
+            "صفحات ممسوحة بلا OCR: " +
+            "، ".join(map(str, report["scanned_pages"])))
     # reopen proof
-    if fmt in ("powerpoint","pptx"):
-        from pptx import Presentation; Presentation(io.BytesIO(data)); return data,report,"pptx"
-    from openpyxl import load_workbook; load_workbook(io.BytesIO(data)); return data,report,"xlsx"
+    if ext == "pptx":
+        from pptx import Presentation; Presentation(io.BytesIO(data))
+    else:
+        from openpyxl import load_workbook; load_workbook(io.BytesIO(data))
+    return data, report, ext
