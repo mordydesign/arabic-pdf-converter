@@ -102,6 +102,7 @@ def api_health():
 def api_convert():
     f = request.files.get("pdf")
     mode = request.form.get("mode", "design")
+    fmt = request.form.get("format", "word")
     password = request.form.get("password", "")
     pages = request.form.get("pages", "")
     if not f or not f.filename.lower().endswith(".pdf"):
@@ -109,11 +110,11 @@ def api_convert():
     data = f.read()
     try:
         previews, npages = engine.preview_pngs(data)
-        docx, report = engine.convert(data, mode, password=password, pages=pages)
+        docx, report, ext = engine.convert_format(data, fmt, mode, password=password, pages=pages)
     except Exception as e:
         return {"ok": False, "error": f"تعذر تحويل الملف: {e}"}, 422
     token = secrets.token_urlsafe(16)
-    name = os.path.splitext(os.path.basename(f.filename))[0] + f"-{mode}.docx"
+    name = os.path.splitext(os.path.basename(f.filename))[0] + f"-{fmt if fmt!='word' else mode}.{ext}"
     STORE[token] = (docx, name, time.time() + 1800)
     for k in [k for k, v in STORE.items() if v[2] < time.time()]:
         STORE.pop(k, None)
@@ -125,7 +126,7 @@ def api_convert():
         "token": token,
         "download_url": f"{base}/download/{token}",
         "filename": name,
-        "mode": mode,
+        "mode": mode, "format": fmt,
         "pages": npages,
         "report": {k: v for k, v in report.items() if k != "texts"},
         "previews": [base64.b64encode(p).decode() for p in previews],
@@ -137,6 +138,7 @@ def api_convert():
 def convert():
     f = request.files.get("pdf")
     mode = request.form.get("mode", "design")
+    fmt = request.form.get("format", "word")
     password = request.form.get("password", "")
     pages = request.form.get("pages", "")
     if not f or not f.filename.lower().endswith(".pdf"):
@@ -144,11 +146,11 @@ def convert():
     data = f.read()
     try:
         previews, npages = engine.preview_pngs(data)
-        docx, report = engine.convert(data, mode, password=password, pages=pages)
+        docx, report, ext = engine.convert_format(data, fmt, mode, password=password, pages=pages)
     except Exception as e:
         return render_template("index.html", error=f"تعذر تحويل الملف: {e}"), 422
     token = secrets.token_urlsafe(16)
-    name = os.path.splitext(os.path.basename(f.filename))[0] + f"-{mode}.docx"
+    name = os.path.splitext(os.path.basename(f.filename))[0] + f"-{fmt if fmt!='word' else mode}.{ext}"
     STORE[token] = (docx, name, time.time() + 1800)
     for k in [k for k, v in STORE.items() if v[2] < time.time()]:
         STORE.pop(k, None)
@@ -165,7 +167,7 @@ def download(token):
         abort(404)
     return send_file(io.BytesIO(item[0]), as_attachment=True,
                      download_name=item[1],
-                     mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+                     mimetype={"docx":"application/vnd.openxmlformats-officedocument.wordprocessingml.document","pptx":"application/vnd.openxmlformats-officedocument.presentationml.presentation","xlsx":"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}.get(item[1].rsplit(".",1)[-1],"application/octet-stream"))
 
 
 if __name__ == "__main__":

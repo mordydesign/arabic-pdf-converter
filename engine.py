@@ -712,3 +712,143 @@ def convert(pdf_bytes, mode, password="", pages=""):
     # reopen proof: never report success on a corrupt DOCX
     Document(io.BytesIO(docx))
     return docx, report
+
+# ---------- PowerPoint / Excel (format-accurate outputs) ----------
+def convert_pptx(pdf_bytes, password="", pages=""):
+    from pptx import Presentation
+    from pptx.util import Emu as PEmu, Pt as PPt
+    from pptx.dml.color import RGBColor as PRGB
+    from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
+    src=_open(pdf_bytes,password); idx=_page_indexes(pages,len(src))
+    prs=Presentation(); prs.slide_width=PEmu(int(src[idx[0]].rect.width*EMU_PT)); prs.slide_height=PEmu(int(src[idx[0]].rect.height*EMU_PT))
+    blank=prs.slide_layouts[6]; report={"pages":len(idx),"spans":0,"texts":[],"ocr_pages":[],"scanned_pages":[],"tables":0,"images":0,"format":"pptx"}
+    for i in idx:
+        page=src[i]; spans,_=_page_spans(page,report); report["spans"]+=len(spans)
+        slide=prs.slides.add_slide(blank)
+        slide.shapes.add_picture(io.BytesIO(_text_free_png(page,spans)),0,0,width=prs.slide_width,height=prs.slide_height)
+        for s,dirv in spans:
+            t=fix_arabic(s["text"]); report["texts"].append(t)
+            x0,y0,x1,y1=s["bbox"]; w=max(x1-x0,20); h=max(y1-y0,12)
+            # widen box around centre so Arabic never clips/wraps
+            w=max(w,_est_width(t,s["size"])*1.25+10); x=(x0+x1)/2-w/2
+            tb=slide.shapes.add_textbox(PEmu(int(x*EMU_PT)),PEmu(int(y0*EMU_PT)),PEmu(int(w*EMU_PT)),PEmu(int((h+8)*EMU_PT)))
+            tf=tb.text_frame; tf.word_wrap=False; tf.margin_left=tf.margin_right=tf.margin_top=tf.margin_bottom=0
+            tf.vertical_anchor=MSO_ANCHOR.MIDDLE
+            p=tf.paragraphs[0]; p.alignment=PP_ALIGN.CENTER
+            run=p.add_run(); run.text=t; f=run.font; f.size=PPt(max(s["size"]*0.92,8)); f.bold="Bold" in s["font"]; f.name=FONT
+            c=_color_hex(s.get("color",0)); f.color.rgb=PRGB(int(c[0:2],16),int(c[2:4],16),int(c[4:6],16))
+            # RTL paragraph + complex-script font
+            pPr=p._pPr if p._pPr is not None else p.get_or_add_pPr(); pPr.set('rtl','1')
+            rPr=run._r.get_or_add_rPr()
+            for tag in ('a:latin','a:cs'):
+                el=rPr.find(qn(tag))
+                if el is None:
+                    el=OxmlElement(tag); rPr.append(el)
+                el.set('typeface',FONT)
+            if abs(dirv[1])>0.5: tb.rotation=270
+    out=io.BytesIO(); prs.save(out); return out.getvalue(),report
+
+def _cell_value(t):
+    s=(t or "").strip().replace(",","").replace("٪","%")
+    try:
+        if s.endswith("%"): return float(s[:-1])/100
+        return int(s) if re.fullmatch(r"-?\d+",s) else float(s)
+    except Exception: return t
+
+def convert_xlsx(pdf_bytes, password="", pages=""):
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+    src=_open(pdf_bytes,password); idx=_page_indexes(pages,len(src))
+    wb=Workbook(); wb.remove(wb.active)
+    report={"pages":len(idx),"tables":0,"texts":[],"ocr_pages":[],"scanned_pages":[],"images":0,"format":"xlsx","cells":0}
+    thin=Border(*[Side(style="thin",color="D8D2C2")]*4)
+    for n,i in enumerate(idx):
+        page=src[i]; ws=wb.create_sheet(f"صفحة {i+1}"[:31]); ws.sheet_view.rightToLeft=True
+        grid=_rect_grid(page)
+        tables=[]
+        try: tables=page.find_tables().tables
+        except Exception: pass
+        if grid:
+            report["tables"]+=1; xs,ys=grid["xs"],grid["ys"]
+            for c in range(len(xs)-1): ws.column_dimensions[get_column_letter(c+1)].width=max((xs[c+1]-xs[c])/7,6)
+            for r in range(len(ys)-1): ws.row_dimensions[r+1].height=max((ys[r+1]-ys[r])*0.9,18)
+            for (r,c),fill in grid["shade"].items():
+                cell=ws.cell(row=r+1,column=c+1)
+                if fill and fill.upper()!="FFFFFF": cell.fill=PatternFill("solid",fgColor=fill)
+                cell.border=thin; cell.alignment=Alignment(horizontal="center",vertical="center",wrap_text=True)
+            for r0,c0,r1,c1 in grid["merges"]:
+                if (r1,c1)!=(r0,c0):
+                    try: ws.merge_cells(start_row=r0+1,start_column=c0+1,end_row=r1+1,end_column=c1+1)
+                    except Exception: pass
+            for (r,c),parts in grid["cells"].items():
+                parts.sort(); txt=" ".join(p[2] for p in parts).strip()
+                if not txt: continue
+                report["texts"].append(txt); report["cells"]+=1
+                cell=ws.cell(row=r+1,column=c+1); cell.value=_cell_value(txt)
+                if isinstance(cell.value,float) and txt.strip().endswith(("٪","%")): cell.number_format='0.00%'
+                cell.font=Font(name=FONT,size=min(max(parts[0][4]*0.8,11),20),bold=any(p[3] for p in parts),color=parts[0][5] if len(parts[0])>5 else "000000")
+                cell.alignment=Alignment(horizontal="center",vertical="center",wrap_text=True); cell.border=thin
+            ws.freeze_panes="A2"; ws.sheet_properties.pageSetUpPr.fitToPage=True
+            ws.page_setup.orientation="landscape" if page.rect.width>page.rect.height else "portrait"; ws.page_setup.fitToWidth=1; ws.page_setup.fitToHeight=0
+            continue
+        if tables:
+            row0=1; spans_all,_=_page_spans(page,report)
+            for t in tables:
+                report["tables"]+=1
+                # geometry + real spans (extract() reverses Arabic glyphs)
+                celltxt={}
+                for ri,row in enumerate(t.rows):
+                    for ci,bbox in enumerate(row.cells):
+                        if not bbox: continue
+                        parts=[]
+                        for sp,_d in spans_all:
+                            cx=(sp["bbox"][0]+sp["bbox"][2])/2; cy=(sp["bbox"][1]+sp["bbox"][3])/2
+                            if bbox[0]-2<=cx<=bbox[2]+2 and bbox[1]-2<=cy<=bbox[3]+2:
+                                parts.append((sp["bbox"][1],-sp["bbox"][0],fix_arabic(sp["text"]),"Bold" in sp["font"],sp["size"],_color_hex(sp.get("color",0))))
+                        parts.sort(); celltxt[(ri,ci)]=parts
+                for ci in range(t.col_count):
+                    w=t.rows[0].cells[ci][2]-t.rows[0].cells[ci][0]
+                    ws.column_dimensions[get_column_letter(ci+1)].width=max(w/7,12)
+                for ri in range(t.row_count):
+                    for ci in range(t.col_count):
+                        parts=celltxt.get((ri,ci),[]); txt=" ".join(x[2] for x in parts).strip()
+                        # Arabic-Indic digits -> numeric value
+                        txt_num=txt  # Arabic-Indic digits keep exact displayed form (extraction order is visual)
+                        if txt: report["texts"].append(txt); report["cells"]+=1
+                        cell=ws.cell(row=row0+ri,column=ci+1); cell.value=_cell_value(txt_num); cell.border=thin
+                        cell.font=Font(name=FONT,size=12,bold=(ri==0 or any(x[3] for x in parts)),color="FFFFFF" if ri==0 else (parts[0][5] if parts else "000000"))
+                        cell.alignment=Alignment(horizontal="center",vertical="center",wrap_text=True)
+                        if ri==0: cell.fill=PatternFill("solid",fgColor="155EEF")
+                    ws.row_dimensions[row0+ri].height=26
+                row0+=t.row_count+2
+            ws.freeze_panes="A2"; continue
+        # no table: preserve reading order lines in one wide RTL column + note
+        spans,_=_page_spans(page,report); ws.column_dimensions["A"].width=110
+        lines={}
+        for s,_d in spans: lines.setdefault(round(s["bbox"][1]/8),[]).append(s)
+        r=1
+        for k in sorted(lines):
+            txt=fix_arabic(" ".join(s["text"] for s in sorted(lines[k],key=lambda s:-s["bbox"][0])))
+            if not txt: continue
+            report["texts"].append(txt); report["cells"]+=1
+            cell=ws.cell(row=r,column=1); cell.value=txt
+            cell.font=Font(name=FONT,size=min(max(max(s["size"] for s in lines[k]),11),20),bold=any("Bold" in s["font"] for s in lines[k]))
+            cell.alignment=Alignment(horizontal="right",vertical="center",wrap_text=True); ws.row_dimensions[r].height=26; r+=1
+        report.setdefault("warnings",[]).append(f"صفحة {i+1}: لا جدول مكتشف، حُفظ النص سطرًا سطرًا")
+    out=io.BytesIO(); wb.save(out); return out.getvalue(),report
+
+def convert_format(pdf_bytes, fmt="word", mode="design", password="", pages=""):
+    fmt=(fmt or "word").lower()
+    if fmt in ("word","docx"):
+        data,report=convert(pdf_bytes,mode,password=password,pages=pages); report["format"]="word"; return data,report,"docx"
+    info=analyze(pdf_bytes,password,pages)
+    fn=convert_pptx if fmt in ("powerpoint","pptx") else convert_xlsx if fmt in ("excel","xlsx") else None
+    if fn is None: raise ValueError("صيغة غير مدعومة")
+    data,report=fn(pdf_bytes,password=password,pages=pages); report.update(info)
+    report.setdefault("warnings",[])
+    if report.get("ocr_pages"): report["warnings"].append("صفحات قُرئت بـOCR (راجع الأرقام والأسماء): "+"، ".join(map(str,report["ocr_pages"])))
+    # reopen proof
+    if fmt in ("powerpoint","pptx"):
+        from pptx import Presentation; Presentation(io.BytesIO(data)); return data,report,"pptx"
+    from openpyxl import load_workbook; load_workbook(io.BytesIO(data)); return data,report,"xlsx"
