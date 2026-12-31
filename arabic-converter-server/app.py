@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Arabic PDF->Word converter web app. Free-server ready (Render/HF Spaces).
+SEO + ads: set env SITE_URL (canonical), ADSENSE_CLIENT (ca-pub-XXXX) and
+ADSENSE_SLOT_TOP / ADSENSE_SLOT_BOTTOM to activate real ads; without them the
+page shows clean placeholder slots and /ads.txt stays empty of fake IDs."""
+import base64, io, os, secrets, time
+from flask import Flask, request, render_template, send_file, abort, Response
+import engine
+
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024
+STORE = {}  # token -> (docx_bytes, filename, expiry)  in-memory, ephemeral disk ok
+
+SITE_URL = os.environ.get("SITE_URL", "").rstrip("/")
+ADSENSE_CLIENT = os.environ.get("ADSENSE_CLIENT", "").strip()
+ADSENSE_SLOT_TOP = os.environ.get("ADSENSE_SLOT_TOP", "").strip()
+ADSENSE_SLOT_BOTTOM = os.environ.get("ADSENSE_SLOT_BOTTOM", "").strip()
+GOOGLE_SITE_VERIFICATION = os.environ.get("GOOGLE_SITE_VERIFICATION", "").strip()
+
+
+@app.context_processor
+def seo_context():
+    return {
+        "site_url": SITE_URL or request.url_root.rstrip("/"),
+        "adsense_client": ADSENSE_CLIENT,
+        "adsense_slot_top": ADSENSE_SLOT_TOP,
+        "adsense_slot_bottom": ADSENSE_SLOT_BOTTOM,
+        "google_site_verification": GOOGLE_SITE_VERIFICATION,
+    }
+
+
+@app.get("/")
+def index():
+    return render_template("index.html")
+
+
+@app.get("/privacy")
+def privacy():
+    return render_template("privacy.html")
+
+
+@app.get("/robots.txt")
+def robots():
+    base = SITE_URL or request.url_root.rstrip("/")
+    return Response(
+        f"User-agent: *\nAllow: /\nDisallow: /download/\nDisallow: /convert\nSitemap: {base}/sitemap.xml\n",
+        mimetype="text/plain")
+
+
+@app.get("/sitemap.xml")
+def sitemap():
+    base = SITE_URL or request.url_root.rstrip("/")
+    urls = "".join(
+        f"<url><loc>{base}{p}</loc><changefreq>weekly</changefreq></url>"
+        for p in ("/", "/privacy"))
+    return Response(
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+        f"{urls}</urlset>",
+        mimetype="application/xml")
+
+
+@app.get("/ads.txt")
+def ads_txt():
+    if ADSENSE_CLIENT.startswith("ca-pub-"):
+        pub = ADSENSE_CLIENT.replace("ca-", "", 1)
+        return Response(f"google.com, {pub}, DIRECT, f08c47fec0942fa0\n",
+                        mimetype="text/plain")
+    return Response("# ads.txt: set ADSENSE_CLIENT env after AdSense approval\n",
+                    mimetype="text/plain")
+
+
+@app.get("/health")
+def health():
+    return {"ok": True, "ocr": bool(engine._tessdata()), "version": "2.0"}
+
+
+@app.post("/convert")
+def convert():
+    f = request.files.get("pdf")
+    mode = request.form.get("mode", "design")
+    password = request.form.get("password", "")
+    pages = request.form.get("pages", "")
+    if not f or not f.filename.lower().endswith(".pdf"):
+        return render_template("index.html", error="اختر ملف PDF صحيحًا"), 400
+    data = f.read()
+    try:
+        previews, npages = engine.preview_pngs(data)
+        docx, report = engine.convert(data, mode, password=password, pages=pages)
+    except Exception as e:
+        return render_template("index.html", error=f"تعذر تحويل الملف: {e}"), 422
+    token = secrets.token_urlsafe(16)
+    name = os.path.splitext(os.path.basename(f.filename))[0] + f"-{mode}.docx"
+    STORE[token] = (docx, name, time.time() + 1800)
+    for k in [k for k, v in STORE.items() if v[2] < time.time()]:
+        STORE.pop(k, None)
+    return render_template(
+        "index.html", done=True, token=token, mode=mode, pages=npages, report=report,
+        previews=[base64.b64encode(p).decode() for p in previews],
+        texts=report.get("texts", [])[:60])
+
+
+@app.get("/download/<token>")
+def download(token):
+    item = STORE.get(token)
+    if not item or item[2] < time.time():
+        abort(404)
+    return send_file(io.BytesIO(item[0]), as_attachment=True,
+                     download_name=item[1],
+                     mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))

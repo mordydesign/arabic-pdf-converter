@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>محول PDF إلى Word بالعربي مجانًا — إصلاح لا واللام ألف والحفاظ على التنسيق</title>
+<meta name="description" content="حوّل PDF إلى Word بالعربي مجانًا مع الحفاظ على التنسيق والجداول RTL، وإصلاح مشكلة لا واللام ألف، وOCR عربي للصفحات الممسوحة، ومعاينة قبل التنزيل.">
+<meta name="keywords" content="تحويل pdf الى word, محول pdf عربي, pdf to word arabic, اصلاح لا, اللام ألف, تحويل ملف pdf الى وورد قابل للتعديل, ocr عربي">
+<link rel="canonical" href="{{ site_url }}/">
+<meta name="robots" content="index,follow">
+{% if google_site_verification %}<meta name="google-site-verification" content="{{ google_site_verification }}">{% endif %}
+<meta property="og:type" content="website"><meta property="og:locale" content="ar_EG">
+<meta property="og:title" content="محول PDF إلى Word بالعربي مجانًا">
+<meta property="og:description" content="تنسيق محفوظ، عربي سليم، إصلاح لا واللام ألف، OCR للصفحات الممسوحة، معاينة قبل التنزيل.">
+<meta property="og:url" content="{{ site_url }}/">
+<meta name="twitter:card" content="summary">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"WebApplication","name":"محول PDF إلى Word بالعربي","url":"{{ site_url }}/","applicationCategory":"UtilitiesApplication","operatingSystem":"Web","inLanguage":"ar","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"description":"تحويل PDF إلى Word بالعربي مع الحفاظ على التنسيق وإصلاح اللام ألف وOCR عربي."}
+</script>
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"FAQPage","mainEntity":[
+{"@type":"Question","name":"هل تحويل PDF إلى Word بالعربي مجاني؟","acceptedAnswer":{"@type":"Answer","text":"نعم، الأداة مجانية ولا تحتاج تسجيلًا."}},
+{"@type":"Question","name":"هل تصلح الأداة مشكلة لا واللام ألف في Word؟","acceptedAnswer":{"@type":"Answer","text":"نعم، تُصلح صور اللام ألف المكسورة مثل اال وتعيدها لا سليمة، مع تقرير قبل وبعد."}},
+{"@type":"Question","name":"هل تدعم الصفحات الممسوحة ضوئيًا؟","acceptedAnswer":{"@type":"Answer","text":"نعم، OCR عربي وإنجليزي للصفحات الممسوحة التي لا تحتوي نصًا مدمجًا."}},
+{"@type":"Question","name":"هل تُحفظ ملفاتي على الخادم؟","acceptedAnswer":{"@type":"Answer","text":"الملف الناتج يُحذف تلقائيًا بعد ٣٠ دقيقة، ولا يُحتفظ بالملف الأصلي."}}]}
+</script>
+{% if adsense_client %}<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client={{ adsense_client }}" crossorigin="anonymous"></script>{% endif %}
+<style>
+*{box-sizing:border-box}body{font-family:"Segoe UI",Tahoma,Arial,sans-serif;background:linear-gradient(160deg,#0b1e4b,#123a8f 55%,#0e7c86);color:#17233b;margin:0;min-height:100vh}
+.wrap{max-width:960px;margin:auto;padding:28px 18px 40px}
+.hero{color:#fff;text-align:center;padding:26px 10px 8px}
+.hero h1{font-size:clamp(28px,5vw,44px);margin:0 0 10px;line-height:1.25}
+.hero p{color:#dbe7ff;font-size:18px;margin:0 auto;max-width:640px;line-height:1.7}
+.badges{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin:18px 0 4px}
+.badges span{background:#ffffff22;border:1px solid #ffffff55;color:#fff;border-radius:999px;padding:7px 16px;font-size:14px}
+.card{background:#fff;border-radius:22px;padding:28px;box-shadow:0 18px 50px #0006;margin-top:22px}
+.drop{border:2.5px dashed #9db8ea;border-radius:16px;padding:30px 18px;text-align:center;background:#f4f8ff;cursor:pointer;transition:.2s}
+.drop:hover,.drop.over{border-color:#2563eb;background:#e8f0ff}
+.drop b{font-size:19px;color:#123a8f}.drop small{display:block;color:#5a6a86;margin-top:6px}
+input[type=file]{display:none}
+.mode{display:flex;gap:14px;flex-wrap:wrap;margin:18px 0}
+.mode label{border:2px solid #dbe4f5;border-radius:16px;padding:16px;cursor:pointer;flex:1;min-width:240px;line-height:1.7;transition:.2s}
+.mode label:has(input:checked){border-color:#2563eb;background:#eef4ff;box-shadow:0 6px 18px #2563eb33}
+.mode b{font-size:18px;color:#123a8f}
+button{background:linear-gradient(90deg,#2563eb,#0e7c86);color:#fff;border:0;border-radius:14px;padding:15px 40px;font-size:19px;font-weight:700;cursor:pointer;width:100%}
+button:disabled{opacity:.6}
+.err{background:#fee;color:#900;padding:14px;border-radius:12px}
+img.prev{max-width:100%;border:1px solid #dde;border-radius:14px;margin:10px 0;box-shadow:0 4px 16px #0002}
+a.dl{display:block;text-align:center;background:linear-gradient(90deg,#16a34a,#0e7c86);color:#fff;padding:16px;border-radius:14px;text-decoration:none;font-size:19px;font-weight:700;margin-top:16px}
+.texts{background:#f7f9fd;border-radius:14px;padding:14px 22px;line-height:1.9;max-height:320px;overflow:auto}
+.ad-slot{border:1.5px dashed #ffffff66;border-radius:12px;color:#cfe0ff;text-align:center;padding:12px;margin:18px 0;font-size:13px}
+h2{color:#123a8f}
+</style>
+</head>
+<body><div class="wrap">
+<div class="hero">
+<h1>محول PDF إلى Word بالعربي</h1>
+<p>حوّل ملفك مع الحفاظ على التنسيق والعربي السليم، وإصلاح مشكلة «لا» واللام ألف في ملفات Word، ومعاينة قبل التنزيل.</p>
+<div class="badges"><span>إصلاح لا واللام ألف</span><span>OCR للصفحات الممسوحة</span><span>جداول RTL</span><span>نفس التصميم أو قابل للتحرير</span><span>معاينة قبل التنزيل</span><span>مجاني</span></div>
+</div>
+{% if adsense_client and adsense_slot_top %}<ins class="adsbygoogle" style="display:block" data-ad-client="{{ adsense_client }}" data-ad-slot="{{ adsense_slot_top }}" data-ad-format="auto" data-full-width-responsive="true"></ins><script>(adsbygoogle=window.adsbygoogle||[]).push({});</script>{% else %}<div class="ad-slot" data-ad-slot="top-banner">مساحة إعلانية</div>{% endif %}
+<div class="card">
+{% if error %}<p class="err">{{ error }}</p>{% endif %}
+<form method="post" action="/convert" enctype="multipart/form-data" id="f">
+  <label class="drop" id="drop"><b id="fname">اختر ملف PDF أو اسحبه هنا</b>
+  <small>حتى ٢٠ ميجابايت — نص مدمج أو صفحات ممسوحة بـOCR عربي/إنجليزي</small>
+  <input type="file" name="pdf" id="pdf" accept="application/pdf" required></label>
+  <div class="mode">
+    <label><input type="radio" name="mode" value="design" {% if mode!='editable' %}checked{% endif %}>
+      <b>نفس التصميم</b><br>الشكل كما هو بالظبط، والنص قابل للتحرير في مكانه.</label>
+    <label><input type="radio" name="mode" value="editable" {% if mode=='editable' %}checked{% endif %}>
+      <b>قابل للتحرير</b><br>فقرات وجداول Word حقيقية سهلة التعديل.</label>
+  </div>
+  <div style="display:flex;gap:12px;flex-wrap:wrap;margin:0 0 16px">
+  <label style="flex:1;min-width:200px">صفحات محددة (اختياري)<br><input name="pages" placeholder="مثال: 1-3,5" style="width:100%;padding:11px;border:1.5px solid #dbe4f5;border-radius:10px"></label>
+  <label style="flex:1;min-width:200px">كلمة مرور PDF (إن وجدت)<br><input type="password" name="password" style="width:100%;padding:11px;border:1.5px solid #dbe4f5;border-radius:10px"></label></div>
+  <button type="submit" id="btn">حوّل الملف الآن</button>
+</form>
+{% if done %}
+<hr>
+<h2>معاينة صفحات الأصل قبل التنزيل ({{ pages }} صفحة)</h2>
+{% for p in previews %}<img class="prev" src="data:image/png;base64,{{ p }}">{% endfor %}
+{% if report %}<div class="texts"><b>تقرير الجودة:</b> صفحات محولة {{ report.pages_selected }} من {{ report.pages_total }} —
+  لام ألف مكسورة قبل الإصلاح {{ report.broken_lam_alef_before }} وبعده {{ report.broken_lam_alef_after }} —
+  جداول {{ report.tables if report.tables is defined else 0 }} — صور {{ report.images }}
+  {% for w in report.warnings %}<br><b>تنبيه:</b> {{ w }}{% endfor %}</div>{% endif %}
+<h2>النص المستخرج بعد إصلاح العربي — راجعه قبل التنزيل</h2>
+<div class="texts"><ul>{% for t in texts %}<li>{{ t }}</li>{% endfor %}</ul></div>
+<p><a class="dl" href="/download/{{ token }}">تنزيل ملف Word (الرابط يعمل ٣٠ دقيقة ثم يُحذف)</a></p>
+{% endif %}
+</div>
+{% if adsense_client and adsense_slot_bottom %}<ins class="adsbygoogle" style="display:block" data-ad-client="{{ adsense_client }}" data-ad-slot="{{ adsense_slot_bottom }}" data-ad-format="auto" data-full-width-responsive="true"></ins><script>(adsbygoogle=window.adsbygoogle||[]).push({});</script>{% else %}<div class="ad-slot" data-ad-slot="bottom-banner">مساحة إعلانية</div>{% endif %}
+<section class="card" style="line-height:1.9">
+<h2>تحويل PDF إلى Word بالعربي بدون كسر التنسيق</h2>
+<p>أغلب المحولات تكسر العربي: تظهر «لا» على شكل «اال»، وتنعكس الجداول، ويضيع التنسيق. هذه الأداة مبنية للعربي أصلًا: تُصلح اللام ألف، وتحافظ على اتجاه الجداول RTL، وتتيح وضعين — «نفس التصميم» بشكل مطابق ونص قابل للتحرير في مكانه، أو «قابل للتحرير» بفقرات وجداول Word حقيقية. الصفحات الممسوحة ضوئيًا تُقرأ بـOCR عربي وإنجليزي، ويمكنك اختيار صفحات محددة وإدخال كلمة مرور PDF، مع معاينة وتقرير جودة قبل التنزيل.</p>
+<h2>أسئلة شائعة</h2>
+<p><b>هل الأداة مجانية؟</b> نعم، بدون تسجيل.</p>
+<p><b>هل تصلح مشكلة «لا»؟</b> نعم، مع تقرير بعدد اللام ألف المكسورة قبل الإصلاح وبعده.</p>
+<p><b>هل تدعم الممسوح ضوئيًا؟</b> نعم، OCR عربي/إنجليزي.</p>
+<p><b>خصوصية ملفاتي؟</b> الناتج يُحذف بعد ٣٠ دقيقة. التفاصيل في <a href="/privacy">سياسة الخصوصية</a>.</p>
+</section>
+<footer style="text-align:center;color:#dbe7ff;padding:18px"><a href="/privacy" style="color:#fff">سياسة الخصوصية</a></footer>
+</div>
+<script>
+const pdf=document.getElementById('pdf'),drop=document.getElementById('drop'),fname=document.getElementById('fname');
+pdf.addEventListener('change',()=>{if(pdf.files[0])fname.textContent=pdf.files[0].name});
+['dragover','dragenter'].forEach(e=>drop.addEventListener(e,ev=>{ev.preventDefault();drop.classList.add('over')}));
+['dragleave','drop'].forEach(e=>drop.addEventListener(e,ev=>{ev.preventDefault();drop.classList.remove('over')}));
+drop.addEventListener('drop',ev=>{const f=ev.dataTransfer.files[0];if(f){pdf.files=ev.dataTransfer.files;fname.textContent=f.name}});
+document.getElementById('f').addEventListener('submit',()=>{const b=document.getElementById('btn');b.disabled=true;b.textContent='جاري التحويل...'});
+</script>
+</body></html>
