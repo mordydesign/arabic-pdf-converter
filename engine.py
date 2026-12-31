@@ -789,7 +789,7 @@ def _docx_tables(page, chars):
 def _write_para(doc_or_cell, lines, body_size=12, page_w=612, margin=36,
                 shading=None, space_after=6, space_before=0, style=None,
                 align=None, indent_box=None, first_existing=False,
-                max_size=28, in_table=False):
+                max_size=28, in_table=False, min_size=0):
     if hasattr(doc_or_cell, "_tc"):
         p = doc_or_cell.paragraphs[0] if first_existing else \
             doc_or_cell.add_paragraph()
@@ -852,7 +852,7 @@ def _write_para(doc_or_cell, lines, body_size=12, page_w=612, margin=36,
         txt = r["text"]
         if not txt:
             continue
-        size = min(max(r["size"], 8), max_size)
+        size = min(max(r["size"], 8, min_size), max_size)
         color = r["color"]
         if color.upper() in ("FFFFFF", "FFFFFE") and not shading:
             color = "000000"
@@ -1080,32 +1080,167 @@ def _order_items(items, page_w, margin, rtl_doc):
         out += sorted(band, key=lambda it: it["bbox"][1])
     return out
 
+
+def _page_frame(page):
+    """Decorative page frame (إطار الصفحة) -> native Word page border.
+    Detects a large stroked rectangle near the page edges, a nested
+    double frame, or four long edge lines forming the frame. Returns
+    {color,width,inset,double} or None. Table/panel borders are far
+    from at least two page edges, so they never match."""
+    W, H = page.rect.width, page.rect.height
+    rects = []
+    for dr in _page_drawings(page):
+        r = dr["rect"]
+        if not dr.get("color") or dr.get("fill"):
+            continue
+        if r.width < 0.72*W or r.height < 0.72*H:
+            continue
+        insets = (r.x0, r.y0, W-r.x1, H-r.y1)
+        if max(insets) > 64 or min(insets) < 2:
+            continue
+        if max(insets) - min(insets) > 26:
+            continue  # lopsided: a panel, not a page frame
+        rects.append({"rect": r, "color": _rgb_hex(dr["color"]),
+                      "width": float(dr.get("width") or 1.0),
+                      "inset": sum(insets)/4})
+    if rects:
+        rects.sort(key=lambda f: -f["rect"].get_area())
+        outer = rects[0]
+        double = any(abs(f["inset"]-outer["inset"]) >= 3 and
+                     abs(f["inset"]-outer["inset"]) <= 16
+                     for f in rects[1:])
+        return {"color": outer["color"], "width": outer["width"],
+                "inset": outer["inset"], "double": double}
+    # four separate edge lines (common in memoranda templates)
+    edges = {"top": [], "bottom": [], "left": [], "right": []}
+    for dr in _page_drawings(page):
+        if not dr.get("color"):
+            continue
+        r = dr["rect"]
+        if r.height < 3 and r.width > 0.8*W:
+            if r.y0 < 64: edges["top"].append(dr)
+            if H-r.y1 < 64: edges["bottom"].append(dr)
+        if r.width < 3 and r.height > 0.8*H:
+            if r.x0 < 64: edges["left"].append(dr)
+            if W-r.x1 < 64: edges["right"].append(dr)
+    if all(edges.values()):
+        top = min(edges["top"], key=lambda d: d["rect"].y0)
+        inset = top["rect"].y0
+        double = len(edges["top"]) > 1 or len(edges["left"]) > 1
+        return {"color": _rgb_hex(top["color"]),
+                "width": float(top.get("width") or 1.0),
+                "inset": inset, "double": double}
+    return None
+
+def _apply_page_frame(sec, frame, margin=36):
+    """Write the frame as a real Word page border (قابل للتعديل من
+    تصميم > حدود الصفحة), never as a picture."""
+    sectPr = sec._sectPr
+    for el in sectPr.findall(qn('w:pgBorders')):
+        sectPr.remove(el)
+    if not frame:
+        return
+    inset = frame["inset"]
+    if inset <= 31:
+        offset, space = "page", max(1, round(inset))
+    else:
+        offset, space = "text", max(0, min(31, round(inset-margin)))
+    borders = OxmlElement('w:pgBorders')
+    borders.set(qn('w:offsetFrom'), offset)
+    val = 'double' if frame["double"] else 'single'
+    sz = str(max(4, min(36, round(frame["width"]*8))))
+    for edge in ("top", "left", "bottom", "right"):
+        el = OxmlElement(f'w:{edge}')
+        el.set(qn('w:val'), val); el.set(qn('w:sz'), sz)
+        el.set(qn('w:space'), str(space))
+        el.set(qn('w:color'), frame["color"])
+        borders.append(el)
+    # pgBorders sits after pgMar in sectPr schema order
+    pgMar = sectPr.find(qn('w:pgMar'))
+    if pgMar is not None:
+        pgMar.addnext(borders)
+    else:
+        sectPr.append(borders)
+
+def _style_headings(d):
+    """Beautiful native heading styles: Arabic font, keep-with-next so a
+    heading never strands at a page bottom, calm spacing. Run-level
+    size/colour from the PDF still win, so the design is preserved."""
+    try:
+        normal = d.styles['Normal']
+        normal.font.name = FONT
+        normal.font.size = Pt(12)
+        rPr = normal.element.get_or_add_rPr()
+        rf = rPr.find(qn('w:rFonts'))
+        if rf is None:
+            rf = OxmlElement('w:rFonts'); rPr.insert(0, rf)
+        for a in ('w:ascii', 'w:hAnsi', 'w:cs', 'w:eastAsia'):
+            rf.set(qn(a), FONT)
+    except Exception:
+        pass
+    for name, size, before, after in (('Heading 1', 20, 14, 6),
+                                      ('Heading 2', 16, 12, 4),
+                                      ('Heading 3', 14, 10, 3)):
+        try:
+            st = d.styles[name]
+        except Exception:
+            continue
+        st.font.name = FONT
+        st.font.bold = True
+        st.font.size = Pt(size)
+        st.font.color.rgb = RGBColor(0x0B, 0x4F, 0x43)
+        pf = st.paragraph_format
+        pf.keep_with_next = True
+        pf.keep_together = True
+        pf.widow_control = True
+        pf.space_before = Pt(before)
+        pf.space_after = Pt(after)
+        pf.line_spacing = 1.12
+        rPr = st.element.get_or_add_rPr()
+        rf = rPr.find(qn('w:rFonts'))
+        if rf is None:
+            rf = OxmlElement('w:rFonts'); rPr.insert(0, rf)
+        for a in ('w:ascii', 'w:hAnsi', 'w:cs', 'w:eastAsia'):
+            rf.set(qn(a), FONT)
+
 def convert_docx_native(pdf_bytes, password="", pages="", mode="design"):
     _DRAWINGS_CACHE.clear()
     src = _open(pdf_bytes, password)
     idx = _page_indexes(pages, len(src))
     d = Document()
+    _style_headings(d)
     report = {"pages": len(idx), "tables": 0, "texts": [], "ocr_pages": [],
               "scanned_pages": [], "images": 0, "paragraphs": 0,
               "text_boxes": 0, "grouped": True, "mode": mode,
-              "format": "word", "table_dims": []}
+              "format": "word", "table_dims": [], "page_frames": 0,
+              "headings": 0}
+    prev_frame_sig = None
     margin = 36
     for n, i in enumerate(idx):
         page = src[i]
         W, H = page.rect.width, page.rect.height
+        frame = _page_frame(page)
+        frame_sig = None if not frame else (
+            frame["color"], round(frame["inset"]), frame["double"],
+            round(frame["width"], 1))
         if n == 0:
             sec = d.sections[0]
         else:
             prev = d.sections[-1]
-            if abs(prev.page_width.pt - W) > 2 or abs(prev.page_height.pt - H) > 2:
+            if abs(prev.page_width.pt - W) > 2 or abs(prev.page_height.pt - H) > 2 \
+                    or frame_sig != prev_frame_sig:
                 sec = d.add_section()
             else:
                 sec = prev
                 d.add_page_break()
+        prev_frame_sig = frame_sig
+        if frame:
+            report["page_frames"] += 1
         sec.orientation = WD_ORIENT.LANDSCAPE if W > H else WD_ORIENT.PORTRAIT
         sec.page_width, sec.page_height = Emu(int(W*EMU_PT)), Emu(int(H*EMU_PT))
         sec.left_margin = sec.right_margin = Emu(int(margin*EMU_PT))
         sec.top_margin = sec.bottom_margin = Emu(int(margin*EMU_PT))
+        _apply_page_frame(sec, frame, margin)
         if n == 0 and mode == "design":
             pix = page.get_pixmap(matrix=pymupdf.Matrix(1, 1))
             r_, g_, b_ = [int(v + (255-v)*0.65) for v in pix.pixel(6, 6)[:3]]
@@ -1142,7 +1277,9 @@ def convert_docx_native(pdf_bytes, password="", pages="", mode="design"):
         for dr in _page_drawings(page):
             r = dr["rect"]
             if r.height < 3 and r.width > 0.35*W:
-                separators.append((r.x0, (r.y0+r.y1)/2, r.x1))
+                separators.append((r.x0, (r.y0+r.y1)/2, r.x1,
+                                   _rgb_hex(dr["color"]) if dr.get("color")
+                                   else None))
         groups = _group_lines(lines, separators)
         # body size = char-weighted median line size
         sizes = sorted((l["size"], len(l["text"])) for l in lines)
@@ -1245,17 +1382,57 @@ def convert_docx_native(pdf_bytes, password="", pages="", mode="design"):
                     style = 'Heading 1'
                 elif max(l["size"] for l in plines) >= body_size + 2.5:
                     style = 'Heading 2'
-                heading = style in ('Heading 1', 'Heading 2')
+                elif (len(txt) <= 90 and len(plines) <= 2 and
+                      (shading or any(
+                          l["color"].upper() not in
+                          ("000000", "111111", "222222", "333333",
+                           "FFFFFF", "FFFFFE")
+                          for l in plines)) and
+                      (shading or any(l["bold"] for l in plines) or
+                       len(plines) == 1 or
+                       abs((min(l["bbox"][0] for l in plines)-margin) -
+                           (W-margin-max(l["bbox"][2] for l in plines))) < 46)):
+                    # bold coloured / banded short line = real heading
+                    # even at body size (memoranda section titles)
+                    style = 'Heading 3'
+                heading = style in ('Heading 1', 'Heading 2', 'Heading 3')
+                if heading:
+                    report["headings"] += 1
                 try:
                     p = _write_para(
                         d, plines, body_size, W, margin, shading=shading,
-                        space_after=3 if heading else (2 if style == 'List Bullet' else 4),
-                        space_before=6 if heading else 0, style=style,
+                        space_after=(6 if style == 'Heading 1' else
+                                     4 if heading else
+                                     2 if style == 'List Bullet' else 4),
+                        space_before=(14 if style == 'Heading 1' else
+                                      10 if heading else 0), style=style,
                         indent_box=(group["bbox"][0], group["bbox"][2])
-                        if not heading else None)
+                        if not heading else None,
+                        min_size=(body_size+7 if style == 'Heading 1' else
+                                  body_size+4 if style == 'Heading 2' else
+                                  body_size+2 if heading else 0))
                 except Exception:
                     p = _write_para(d, plines, body_size, W, margin,
                                     shading=shading)
+                if heading:
+                    p.paragraph_format.keep_with_next = True
+                    p.paragraph_format.keep_together = True
+                    if not shading:
+                        gy1 = max(l["bbox"][3] for l in plines)
+                        rule = next((c for _x0, sy, _x1, c in
+                                     [(a, b, cc, (dd[0] if dd else None))
+                                      for a, b, cc, *dd in separators]
+                                     if 0 <= sy-gy1 <= 20 and c), None)
+                        if rule:
+                            pPr0 = p._p.get_or_add_pPr()
+                            pBdr0 = OxmlElement('w:pBdr')
+                            el0 = OxmlElement('w:bottom')
+                            el0.set(qn('w:val'), 'single')
+                            el0.set(qn('w:sz'), '9')
+                            el0.set(qn('w:space'), '4')
+                            el0.set(qn('w:color'), rule)
+                            pBdr0.append(el0)
+                            _insert_ordered(pPr0, pBdr0, _PPR_ORDER)
                 if shading:
                     pPr = p._p.get_or_add_pPr()
                     pBdr = OxmlElement('w:pBdr')
@@ -1896,7 +2073,7 @@ def _group_lines(lines, separators=()):
                     and not same_shape and not column_cells:
                 continue
             if any(ly1 - 2 <= sy <= y0 + 2 and sx0 < x1 and sx1 > x0
-                   for sx0, sy, sx1 in separators):
+                   for sx0, sy, sx1, *_c in separators):
                 continue  # a ruled separator starts a new block
             same_block = line["block"] >= 0 and line["block"] == last["block"]
             bullet = bool(re.match(r"^[•·▪◦\-–—*]\s", line["text"])) or \

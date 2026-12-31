@@ -850,6 +850,175 @@ def office_to_pdf(filename, data):
 
 
 
+# ------------------------------------------------------- media formats
+# MP3 / MP4 / JPG / PDF parity-plus: ffmpeg (free) via system binary or
+# the imageio-ffmpeg bundled binary. Quality/trim/scale options beat the
+# plain one-click converters; Arabic names and honest limits kept.
+def _ffmpeg_exe():
+    import shutil
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+def _run_ffmpeg(args, timeout=170):
+    import subprocess
+    exe = _ffmpeg_exe()
+    if not exe:
+        raise ToolError("تحويل الصوت والفيديو غير متاح على هذا الخادم بعد")
+    try:
+        proc = subprocess.run([exe, "-y", "-hide_banner", "-loglevel",
+                               "error"] + args,
+                              capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise ToolError("استغرق التحويل وقتًا طويلًا — جرّب ملفًا أقصر أو أصغر")
+    if proc.returncode != 0:
+        tail = proc.stderr.decode("utf-8", "ignore")[-300:]
+        raise ToolError("تعذر تحويل الملف — تأكد أنه سليم. " + tail)
+
+def _media_convert(filename, data, out_ext, args_builder, note):
+    import tempfile
+    ext = os.path.splitext(filename or "")[1].lower()
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "input" + (ext or ".bin"))
+        out = os.path.join(td, "output." + out_ext)
+        with open(src, "wb") as fh:
+            fh.write(data)
+        _run_ffmpeg(args_builder(src, out))
+        if not os.path.exists(out) or os.path.getsize(out) == 0:
+            raise ToolError("تعذر تحويل الملف — تأكد أنه سليم")
+        with open(out, "rb") as fh:
+            result = fh.read()
+    return result, "media." + out_ext, {
+        "size": len(result), "from_size": len(data), "note": note}
+
+def _trim_args(start, end):
+    args = []
+    try:
+        st = float(str(start).translate(_AR_DIGITS) or 0)
+    except Exception:
+        st = 0
+    try:
+        en = float(str(end).translate(_AR_DIGITS) or 0)
+    except Exception:
+        en = 0
+    if st > 0:
+        args += ["-ss", str(st)]
+    if en > st and en > 0:
+        args += ["-t", str(en - st)]
+    return args
+
+def video_to_mp3(filename, data, quality="192", start="", end=""):
+    """MP4/MOV/MKV/WEBM/AVI -> MP3 with bitrate + trim (competitor-plus)."""
+    if os.path.splitext(filename or "")[1].lower() not in (
+            ".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".3gp"):
+        raise ToolError("اختر ملف فيديو صحيحًا MP4 أو MOV أو MKV أو WEBM")
+    br = quality if quality in ("96", "128", "192", "256", "320") else "192"
+    return _media_convert(
+        filename, data, "mp3",
+        lambda src, out: _trim_args(start, end) + [
+            "-i", src, "-vn", "-codec:a", "libmp3lame",
+            "-b:a", br + "k", "-ar", "44100", out],
+        f"صوت MP3 بجودة {br} كيلوبت — بدون علامة مائية")
+
+def audio_convert(filename, data, fmt="mp3", quality="192"):
+    """MP3/WAV/M4A/OGG/FLAC/AAC -> MP3/WAV/M4A/OGG."""
+    if os.path.splitext(filename or "")[1].lower() not in (
+            ".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".opus", ".wma"):
+        raise ToolError("اختر ملف صوت صحيحًا MP3 أو WAV أو M4A أو OGG")
+    fmt = fmt if fmt in ("mp3", "wav", "m4a", "ogg") else "mp3"
+    br = quality if quality in ("96", "128", "192", "256", "320") else "192"
+    codec = {"mp3": ["-codec:a", "libmp3lame", "-b:a", br + "k"],
+             "wav": ["-codec:a", "pcm_s16le"],
+             "m4a": ["-codec:a", "aac", "-b:a", br + "k"],
+             "ogg": ["-codec:a", "libvorbis", "-b:a", br + "k"]}[fmt]
+    return _media_convert(filename, data, fmt,
+                          lambda src, out: ["-i", src, "-vn"] + codec + [out],
+                          f"تحويل صوت إلى {fmt.upper()} بجودة {br} كيلوبت")
+
+def video_convert(filename, data, fmt="mp4", quality="balanced",
+                  scale="original", start="", end=""):
+    """Video -> MP4 (H.264, plays everywhere) / WEBM / GIF, with
+    quality + scale + trim. MP4 compression is the headline use."""
+    if os.path.splitext(filename or "")[1].lower() not in (
+            ".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".3gp", ".wmv"):
+        raise ToolError("اختر ملف فيديو صحيحًا MP4 أو MOV أو MKV أو WEBM")
+    fmt = fmt if fmt in ("mp4", "webm", "gif") else "mp4"
+    crf = {"high": "20", "balanced": "24", "small": "29"}.get(quality, "24")
+    vf = []
+    if scale in ("1080", "720", "480"):
+        vf = ["-vf", f"scale=-2:'min({scale},ih)'"]
+    if fmt == "gif":
+        vf = ["-vf", "fps=12,scale='min(640,iw)':-1:flags=lanczos"]
+        codec = []
+    elif fmt == "webm":
+        codec = ["-codec:v", "libvpx-vp9", "-b:v", "0", "-crf", "32",
+                 "-codec:a", "libopus", "-b:a", "128k"]
+    else:
+        codec = ["-codec:v", "libx264", "-preset", "veryfast",
+                 "-crf", crf, "-pix_fmt", "yuv420p",
+                 "-codec:a", "aac", "-b:a", "128k" if quality == "small" else "160k",
+                 "-movflags", "+faststart"]
+    return _media_convert(
+        filename, data, fmt,
+        lambda src, out: _trim_args(start, end) + ["-i", src] + vf +
+        codec + [out],
+        f"فيديو {fmt.upper()} — جودة {quality} وحجم أخف للواتساب والمشاركة")
+
+def image_convert(files, fmt="jpg", quality="88", width="original"):
+    """JPG/PNG/WEBP/BMP/GIF -> JPG/PNG/WEBP, batch, quality + resize.
+    Transparency flattens on white for JPG (no black boxes)."""
+    from PIL import Image, ImageOps
+    fmt = fmt if fmt in ("jpg", "png", "webp") else "jpg"
+    try:
+        q = max(40, min(100, int(str(quality).translate(_AR_DIGITS))))
+    except Exception:
+        q = 88
+    try:
+        max_w = int(str(width).translate(_AR_DIGITS))
+    except Exception:
+        max_w = 0
+    if not files:
+        raise ToolError("اختر صورة واحدة على الأقل")
+    if len(files) > MAX_FILES:
+        raise ToolError(f"الحد الأقصى {MAX_FILES} صورة في المرة الواحدة")
+    out_items = []
+    for name, data in files:
+        try:
+            img = Image.open(io.BytesIO(data))
+            img = ImageOps.exif_transpose(img)
+        except Exception:
+            raise ToolError(f"تعذرت قراءة الصورة: {name}")
+        if max_w and img.width > max_w:
+            img = img.resize((max_w, round(img.height*max_w/img.width)),
+                             Image.LANCZOS)
+        buf = io.BytesIO()
+        if fmt == "jpg":
+            if img.mode in ("RGBA", "LA", "P"):
+                bg = Image.new("RGB", img.size, (255, 255, 255))
+                bg.paste(img, mask=img.convert("RGBA").split()[-1])
+                img = bg
+            else:
+                img = img.convert("RGB")
+            img.save(buf, "JPEG", quality=q, optimize=True,
+                     progressive=True)
+        elif fmt == "webp":
+            img.save(buf, "WEBP", quality=q, method=6)
+        else:
+            img.save(buf, "PNG", optimize=True)
+        out_items.append((f"{_stem(name, 'صورة')}.{fmt}", buf.getvalue()))
+    note = f"{len(out_items)} صورة بصيغة {fmt.upper()} جودة {q}"
+    if len(out_items) == 1:
+        return out_items[0][1], "image." + fmt, {"size": len(out_items[0][1]),
+                                                  "note": note}
+    zipped = _zip(out_items)
+    return zipped, "images.zip", {"size": len(zipped), "note": note}
+
+
 def thumbnail_pdf(data, password="", width=340):
     """First-page preview thumbnail (fallback when client-side pdf.js
     cannot render): PNG base64 + page count. Nothing is stored."""
@@ -1035,6 +1204,34 @@ def register(app, store, public_base):
                     raise ToolError("اختر ملف أوفيس صحيحًا")
                 data, suffix, report = office_to_pdf(f.filename, f.read())
                 name = f"{_stem(f.filename)}-{suffix}"
+            elif tool in ("video-to-mp3", "audio-convert", "video-convert"):
+                f = request.files.get("media")
+                if not f or not f.filename:
+                    raise ToolError("اختر ملف صوت أو فيديو صحيحًا")
+                raw = f.read()
+                if tool == "video-to-mp3":
+                    data, suffix, report = video_to_mp3(
+                        f.filename, raw, form.get("quality", "192"),
+                        form.get("start", ""), form.get("end", ""))
+                elif tool == "audio-convert":
+                    data, suffix, report = audio_convert(
+                        f.filename, raw, form.get("format", "mp3"),
+                        form.get("quality", "192"))
+                else:
+                    data, suffix, report = video_convert(
+                        f.filename, raw, form.get("format", "mp4"),
+                        form.get("quality", "balanced"),
+                        form.get("scale", "original"),
+                        form.get("start", ""), form.get("end", ""))
+                name = f"{_stem(f.filename)}-{suffix}"
+            elif tool == "image-convert":
+                files = many("images", (".png", ".jpg", ".jpeg", ".webp",
+                                        ".bmp", ".gif"))
+                data, suffix, report = image_convert(
+                    files, form.get("format", "jpg"),
+                    form.get("quality", "88"), form.get("width", "original"))
+                name = f"{_stem(files[0][0], 'صورة')}-{suffix}" if files \
+                    else "image.jpg"
             elif tool == "thumbnail":
                 f, raw = one_pdf()
                 return {"ok": True, **thumbnail_pdf(raw, pw)}
@@ -1053,4 +1250,5 @@ def register(app, store, public_base):
             "pdf-to-images", "images-to-pdf", "watermark", "page-numbers",
             "protect", "unlock", "extract-text", "extract-images",
             "organize", "repair", "ocr-searchable", "crop", "redact",
-            "office-to-pdf", "thumbnail"]}
+            "office-to-pdf", "video-to-mp3", "audio-convert",
+            "video-convert", "image-convert", "thumbnail"]}
