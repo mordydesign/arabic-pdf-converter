@@ -75,6 +75,64 @@ def health():
     return {"ok": True, "ocr": bool(engine._tessdata()), "version": "2.0"}
 
 
+# --- API for the static Cloudflare frontend (hybrid hosting) ---
+# The public site lives on Cloudflare (never sleeps, unlimited bandwidth);
+# this service is only the conversion engine. CORS is open because the API
+# is public and stateless apart from the 30-minute download token.
+@app.after_request
+def cors(resp):
+    if request.path.startswith("/api/") or request.path == "/health":
+        resp.headers["Access-Control-Allow-Origin"] = "*"
+        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    return resp
+
+
+@app.route("/api/convert", methods=["OPTIONS"])
+def api_convert_preflight():
+    return Response(status=204)
+
+
+@app.get("/api/health")
+def api_health():
+    return health()
+
+
+@app.post("/api/convert")
+def api_convert():
+    f = request.files.get("pdf")
+    mode = request.form.get("mode", "design")
+    password = request.form.get("password", "")
+    pages = request.form.get("pages", "")
+    if not f or not f.filename.lower().endswith(".pdf"):
+        return {"ok": False, "error": "اختر ملف PDF صحيحًا"}, 400
+    data = f.read()
+    try:
+        previews, npages = engine.preview_pngs(data)
+        docx, report = engine.convert(data, mode, password=password, pages=pages)
+    except Exception as e:
+        return {"ok": False, "error": f"تعذر تحويل الملف: {e}"}, 422
+    token = secrets.token_urlsafe(16)
+    name = os.path.splitext(os.path.basename(f.filename))[0] + f"-{mode}.docx"
+    STORE[token] = (docx, name, time.time() + 1800)
+    for k in [k for k, v in STORE.items() if v[2] < time.time()]:
+        STORE.pop(k, None)
+    # Download must point at this engine host, not SITE_URL (which may be
+    # the Cloudflare frontend domain).
+    base = request.url_root.rstrip("/")
+    return {
+        "ok": True,
+        "token": token,
+        "download_url": f"{base}/download/{token}",
+        "filename": name,
+        "mode": mode,
+        "pages": npages,
+        "report": {k: v for k, v in report.items() if k != "texts"},
+        "previews": [base64.b64encode(p).decode() for p in previews],
+        "texts": report.get("texts", [])[:60],
+    }
+
+
 @app.post("/convert")
 def convert():
     f = request.files.get("pdf")
