@@ -8,7 +8,20 @@ from flask import Flask, request, render_template, send_file, abort, Response
 import engine
 
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024
+# Merge/images tools sum several files, so the request cap must fit a
+# batch (60 MB of files + multipart overhead). The single-file converter
+# keeps its own 20 MB cap below (OCR memory on the free box); tools that
+# take one file may use the larger cap.
+app.config["MAX_CONTENT_LENGTH"] = 64 * 1024 * 1024
+CONVERT_MAX_BYTES = 20 * 1024 * 1024
+
+
+@app.errorhandler(413)
+def too_large(e):
+    # JSON + Arabic, never Flask's HTML page: the frontend parses JSON and
+    # an HTML 413 used to surface as a misleading "connection failed".
+    return {"ok": False, "error": "حجم الملفات أكبر من الحد المسموح "
+            "(٦٠ ميجا مجموعًا) — قسّمها على مرتين أو صغّرها بأداة الضغط"}, 413
 STORE = {}  # token -> (docx_bytes, filename, expiry)  in-memory, ephemeral disk ok
 
 SITE_URL = os.environ.get("SITE_URL", "").rstrip("/")
@@ -127,6 +140,9 @@ def api_convert():
     if not f or not f.filename.lower().endswith(".pdf"):
         return {"ok": False, "error": "اختر ملف PDF صحيحًا"}, 400
     data = f.read()
+    if len(data) > CONVERT_MAX_BYTES:
+        return {"ok": False, "error": "ملف التحويل أكبر من ٢٠ ميجا — "
+                "صغّره أولًا بأداة «ضغط PDF» ثم حوّله"}, 413
     try:
         previews, npages = engine.preview_pngs(data)
         docx, report, ext = engine.convert_format(data, fmt, mode, password=password, pages=pages)
@@ -164,6 +180,8 @@ def convert():
     if not f or not f.filename.lower().endswith(".pdf"):
         return render_template("index.html", error="اختر ملف PDF صحيحًا"), 400
     data = f.read()
+    if len(data) > CONVERT_MAX_BYTES:
+        return render_template("index.html", error="ملف التحويل أكبر من ٢٠ ميجا — صغّره أولًا بأداة «ضغط PDF» ثم حوّله"), 413
     try:
         previews, npages = engine.preview_pngs(data)
         docx, report, ext = engine.convert_format(data, fmt, mode, password=password, pages=pages)
@@ -187,7 +205,7 @@ def download(token):
         abort(404)
     return send_file(io.BytesIO(item[0]), as_attachment=True,
                      download_name=item[1],
-                     mimetype={"docx":"application/vnd.openxmlformats-officedocument.wordprocessingml.document","pptx":"application/vnd.openxmlformats-officedocument.presentationml.presentation","xlsx":"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}.get(item[1].rsplit(".",1)[-1],"application/octet-stream"))
+                     mimetype={"docx":"application/vnd.openxmlformats-officedocument.wordprocessingml.document","pptx":"application/vnd.openxmlformats-officedocument.presentationml.presentation","xlsx":"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet","pdf":"application/pdf","zip":"application/zip","png":"image/png","jpg":"image/jpeg","jpeg":"image/jpeg","txt":"text/plain; charset=utf-8"}.get(item[1].rsplit(".",1)[-1].lower(),"application/octet-stream"))
 
 
 if __name__ == "__main__":

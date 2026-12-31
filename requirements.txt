@@ -5,3 +5,5 @@ python-docx>=1.1
 python-pptx>=0.6
 openpyxl>=3.1
 Pillow>=10
+arabic-reshaper>=3.0
+python-bidi>=0.4

@@ -1,5 +1,19 @@
 FROM python:3.12-slim
-RUN apt-get update && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-ara tesseract-ocr-eng && rm -rf /var/lib/apt/lists/*
+# tesseract: Arabic OCR. libreoffice-*: office-to-pdf tool (free).
+# fonts-noto-core + fonts-liberation: Arabic/Latin rendering in office files.
+# NOTE: LibreOffice grows the image by roughly 600MB and a conversion can
+# use ~300MB RAM — watch the free Railway box (0.5GB) on first deploy.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    tesseract-ocr tesseract-ocr-ara tesseract-ocr-eng \
+    libreoffice-writer libreoffice-calc libreoffice-impress \
+    fonts-noto-core fonts-liberation curl \
+    && rm -rf /var/lib/apt/lists/*
+# Arabic OCR quality: replace the small tessdata_fast Arabic model with
+# tessdata_best (Apache-2.0) — measurably better on scanned Arabic.
+RUN curl -fsSL -o /usr/share/tesseract-ocr/5/tessdata/ara.traineddata \
+    https://github.com/tesseract-ocr/tessdata_best/raw/main/ara.traineddata \
+    || curl -fsSL -o /usr/share/tesseract-ocr/4.00/tessdata/ara.traineddata \
+    https://github.com/tesseract-ocr/tessdata_best/raw/main/ara.traineddata
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt

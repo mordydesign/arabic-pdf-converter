@@ -64,11 +64,32 @@ def parse_pages(spec, total):
     return pages
 
 
+def _is_pdf_bytes(head):
+    return b"%PDF-" in (head or b"")[:1024]
+
+
 def _open(data, password=""):
+    if not _is_pdf_bytes(data):
+        raise ToolError("الملف ليس PDF صحيحًا أو تالف")
     try:
         doc = pymupdf.open(stream=data, filetype="pdf")
     except Exception:
         raise ToolError("الملف ليس PDF صحيحًا أو تالف")
+    return _check_doc(doc, password)
+
+
+def _open_path(path, password=""):
+    with open(path, "rb") as fh:
+        if not _is_pdf_bytes(fh.read(1024)):
+            raise ToolError("الملف ليس PDF صحيحًا أو تالف")
+    try:
+        doc = pymupdf.open(path)
+    except Exception:
+        raise ToolError("الملف ليس PDF صحيحًا أو تالف")
+    return _check_doc(doc, password)
+
+
+def _check_doc(doc, password=""):
     if doc.needs_pass:
         if not password:
             raise ToolError("الملف محمي بكلمة مرور — اكتبها في خانة كلمة المرور")
@@ -108,15 +129,37 @@ def merge_pdfs(files, password=""):
         raise ToolError("اختر ملفين PDF على الأقل للدمج")
     if len(files) > MAX_FILES:
         raise ToolError(f"الحد الأقصى {MAX_FILES} ملفًا في المرة الواحدة")
+    return _merge([(name, lambda d=data: _open(d, password))
+                   for name, data in files])
+
+
+def merge_pdf_paths(files, password=""):
+    """files: [(filename, path)] — same merge without holding every
+    upload in RAM (a 60 MB batch on the 0.5 GB box)."""
+    return _merge([(name, lambda p=path: _open_path(p, password))
+                   for name, path in files])
+
+
+def _merge(sources):
+    if len(sources) < 2:
+        raise ToolError("اختر ملفين PDF على الأقل للدمج")
+    if len(sources) > MAX_FILES:
+        raise ToolError(f"الحد الأقصى {MAX_FILES} ملفًا في المرة الواحدة")
     out = pymupdf.open()
     per_file = []
-    for name, data in files:
-        doc = _open(data, password)
-        out.insert_pdf(doc)
+    for name, opener in sources:
+        try:
+            doc = opener()
+        except ToolError as e:
+            raise ToolError(f"«{name}»: {e}")
+        try:
+            out.insert_pdf(doc)
+        except Exception:
+            raise ToolError(f"«{name}»: تعذر دمج هذا الملف")
         per_file.append({"file": name, "pages": doc.page_count})
         doc.close()
-    if out.page_count > MAX_PAGES:
-        raise ToolError(f"الناتج كبير جدًا ({out.page_count} صفحة) — الحد {MAX_PAGES}")
+        if out.page_count > MAX_PAGES:
+            raise ToolError(f"الناتج كبير جدًا ({out.page_count} صفحة) — الحد {MAX_PAGES}")
     data = _save(out)
     return data, "merged.pdf", {"pages": out.page_count, "files": per_file,
                                  "size": len(data)}
@@ -289,6 +332,537 @@ def images_to_pdf(files, page_size="fit", margin_mm=0):
                                 "size": len(out)}
 
 
+# ------------------------------------------- Phase 2 (iLovePDF parity+)
+# Watermark / page numbers / protect / unlock / extract text+images /
+# organize / repair / OCR-searchable / crop / redact / office-to-pdf.
+# Arabic advantage: PyMuPDF text insertion does NOT shape Arabic (letters
+# come out disconnected/reversed — verified), so visible Arabic stamps are
+# rendered as transparent PNGs with Pillow+libraqm (arabic-reshaper+bidi
+# fallback) using the bundled Noto Sans Arabic Bold (OFL, fonts/ folder).
+_FONT_CANDIDATES = [
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts",
+                 "NotoSansArabic-Bold.ttf"),
+    "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Bold.ttf",
+]
+
+
+def _arabic_font_path():
+    for p in _FONT_CANDIDATES:
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def _text_png(text, size_pt, color=(0.45, 0.45, 0.45), opacity=0.35,
+              scale=3):
+    """Transparent PNG of correctly-shaped Arabic/Latin text.
+    Returns (png_bytes, width_pt, height_pt)."""
+    from PIL import Image, ImageDraw, ImageFont, features
+    font_path = _arabic_font_path()
+    if not font_path:
+        raise ToolError("خط عربي غير متاح على الخادم")
+    px = max(12, int(size_pt * scale))
+    font = ImageFont.truetype(font_path, px)
+    is_ar = bool(re.search(r"[\u0600-\u06ff]", text))
+    draw_text, kwargs = text, {}
+    if features.check("raqm"):
+        kwargs = {"direction": "rtl" if is_ar else "ltr",
+                  "language": "ar" if is_ar else "en"}
+    elif is_ar:  # pure-python shaping fallback (requirements.txt)
+        try:
+            import arabic_reshaper
+            from bidi.algorithm import get_display
+            draw_text = get_display(arabic_reshaper.reshape(text))
+        except Exception:
+            pass
+    probe = ImageDraw.Draw(Image.new("RGBA", (8, 8)))
+    box = probe.textbbox((0, 0), draw_text, font=font, **kwargs)
+    pad = px // 3
+    w, h = box[2] - box[0] + 2 * pad, box[3] - box[1] + 2 * pad
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    alpha = max(0, min(255, int(opacity * 255)))
+    rgb = tuple(int(c * 255) for c in color)
+    ImageDraw.Draw(img).text((pad - box[0], pad - box[1]), draw_text,
+                             font=font, fill=rgb + (alpha,), **kwargs)
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    return buf.getvalue(), w / scale, h / scale
+
+
+_COLORS = {"gray": (0.45, 0.45, 0.45), "red": (0.78, 0.12, 0.12),
+           "teal": (0.0, 0.48, 0.37), "gold": (0.72, 0.47, 0.05),
+           "navy": (0.04, 0.16, 0.32), "black": (0.08, 0.08, 0.08)}
+
+
+def watermark_pdf(data, text="", position="center", opacity=0.35, size=48,
+                  color="gray", pages="", password="", image_bytes=None):
+    if not text.strip() and not image_bytes:
+        raise ToolError("اكتب نص العلامة المائية أو اختر صورة لها")
+    if position not in ("center", "tile", "bottom"):
+        raise ToolError("موضع علامة غير صحيح")
+    opacity = max(0.05, min(float(opacity or 0.35), 1.0))
+    size = max(10, min(float(size or 48), 160))
+    doc = _open(data, password)
+    targets = parse_pages(pages, doc.page_count) if pages.strip() \
+        else list(range(doc.page_count))
+    if image_bytes:
+        stamp, sw, sh = image_bytes, None, None
+    else:
+        stamp, sw, sh = _text_png(text.strip(), size,
+                                  _COLORS.get(color, _COLORS["gray"]),
+                                  opacity)
+    if position in ("center", "tile"):
+        # insert_image rotate only accepts 0/90/180/270 — rotate the
+        # stamp image itself for the classic diagonal watermark.
+        from PIL import Image
+        im = Image.open(io.BytesIO(stamp)).convert("RGBA")
+        rotated = im.rotate(35, expand=True, resample=Image.BICUBIC)
+        buf = io.BytesIO()
+        rotated.save(buf, "PNG")
+        stamp = buf.getvalue()
+        scale = 3 if not image_bytes else 2
+        sw, sh = rotated.width / scale, rotated.height / scale
+    for p in targets:
+        page = doc[p]
+        r = page.rect
+        if position == "bottom":
+            w = min(sw or r.width * 0.4, r.width * 0.8)
+            h = (sh * w / sw) if sw else w * 0.4
+            rect = pymupdf.Rect((r.width - w) / 2, r.height - h - 24,
+                                (r.width + w) / 2, r.height - 24)
+            page.insert_image(rect, stream=stamp, keep_proportion=True,
+                              overlay=True,
+                              alpha=int(opacity*255) if image_bytes else -1)
+        elif position == "tile":
+            w = r.width / 2.6
+            h = (sh * w / sw) if sw else w * 0.4
+            for row in range(3):
+                for col in range(2):
+                    cx = r.width * (0.27 + 0.46 * col)
+                    cy = r.height * (0.2 + 0.3 * row)
+                    rect = pymupdf.Rect(cx - w / 2, cy - h / 2,
+                                        cx + w / 2, cy + h / 2)
+                    page.insert_image(rect, stream=stamp,
+                                      keep_proportion=True, overlay=True,
+                                      rotate=0,
+                                      alpha=int(opacity*255) if image_bytes else -1)
+        else:  # center diagonal
+            w = min(r.width * 0.92, (sw or r.width * 0.6) * 1.6)
+            h = (sh * w / sw) if sw else w * 0.45
+            if h > r.height * 0.7:
+                h, w = r.height * 0.7, w * r.height * 0.7 / h
+            rect = pymupdf.Rect((r.width - w) / 2, (r.height - h) / 2,
+                                (r.width + w) / 2, (r.height + h) / 2)
+            page.insert_image(rect, stream=stamp, keep_proportion=True,
+                              overlay=True, rotate=0,
+                              alpha=int(opacity*255) if image_bytes else -1)
+    out = _save(doc)
+    return out, "watermarked.pdf", {"pages": doc.page_count,
+                                    "stamped": len(targets),
+                                    "size": len(out)}
+
+
+_AR_INDIC = str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩")
+
+
+def page_numbers_pdf(data, position="bottom-center", fmt="arabic",
+                     digits="arabic", start=1, skip_first=False, size=13,
+                     password=""):
+    if position not in ("bottom-center", "bottom-left", "bottom-right",
+                        "top-center", "top-left", "top-right"):
+        raise ToolError("موضع ترقيم غير صحيح")
+    start = max(0, min(int(start or 1), 100000))
+    size = max(8, min(float(size or 13), 36))
+    doc = _open(data, password)
+    total = doc.page_count
+    cache, numbered = {}, 0
+    for i in range(total):
+        if skip_first and i == 0:
+            continue
+        n = start + i - (1 if skip_first else 0)
+        shown_total = total - (1 if skip_first else 0) + start - 1
+        if fmt == "number":
+            label = str(n)
+        elif fmt == "of":
+            label = f"{n} / {shown_total}"
+        else:
+            label = f"صفحة {n} من {shown_total}"
+        if digits == "arabic":
+            label = label.translate(_AR_INDIC)
+        if label not in cache:
+            cache[label] = _text_png(label, size, _COLORS["navy"], 0.92)
+        stamp, sw, sh = cache[label]
+        r = doc[i].rect
+        y = r.height - sh - 18 if position.startswith("bottom") else 18
+        if position.endswith("center"):
+            x = (r.width - sw) / 2
+        elif position.endswith("left"):
+            x = 28
+        else:
+            x = r.width - sw - 28
+        doc[i].insert_image(pymupdf.Rect(x, y, x + sw, y + sh),
+                            stream=stamp, keep_proportion=True, overlay=True)
+        numbered += 1
+    out = _save(doc)
+    return out, "numbered.pdf", {"pages": total, "numbered": numbered,
+                                 "size": len(out)}
+
+
+def protect_pdf(data, new_password, allow_print=True, allow_copy=False,
+                password=""):
+    if not new_password or len(new_password) < 4:
+        raise ToolError("كلمة المرور الجديدة ٤ أحرف على الأقل")
+    doc = _open(data, password)
+    perms = pymupdf.PDF_PERM_ACCESSIBILITY
+    if allow_print:
+        perms |= pymupdf.PDF_PERM_PRINT | pymupdf.PDF_PERM_PRINT_HQ
+    if allow_copy:
+        perms |= pymupdf.PDF_PERM_COPY
+    out = doc.tobytes(encryption=pymupdf.PDF_ENCRYPT_AES_256,
+                      user_pw=new_password, owner_pw=new_password,
+                      permissions=perms, garbage=3, deflate=True)
+    return out, "protected.pdf", {
+        "pages": doc.page_count, "size": len(out),
+        "note": "تشفير AES-256 — احفظ كلمة المرور، لا يمكن استرجاعها"}
+
+
+def unlock_pdf(data, password=""):
+    """Remove protection from the user's OWN file. A user password is
+    still required to open it; owner-only restrictions are dropped."""
+    try:
+        doc = pymupdf.open(stream=data, filetype="pdf")
+    except Exception:
+        raise ToolError("الملف ليس PDF صحيحًا أو تالف")
+    if not doc.is_encrypted and not doc.needs_pass:
+        raise ToolError("الملف غير محمي أصلًا — لا حاجة لفك الحماية")
+    if doc.needs_pass:
+        if not password:
+            raise ToolError("اكتب كلمة مرور الملف لفك حمايته")
+        if not doc.authenticate(password):
+            raise ToolError("كلمة المرور غير صحيحة")
+    if doc.page_count == 0 or doc.page_count > MAX_PAGES:
+        raise ToolError("عدد صفحات غير مدعوم")
+    out = doc.tobytes(encryption=pymupdf.PDF_ENCRYPT_NONE,
+                      garbage=3, deflate=True)
+    return out, "unlocked.pdf", {"pages": doc.page_count, "size": len(out),
+                                 "note": "أُزيلت الحماية من ملفك"}
+
+
+def extract_text_pdf(data, pages="", password=""):
+    doc = _open(data, password)
+    targets = parse_pages(pages, doc.page_count) if pages.strip() \
+        else list(range(doc.page_count))
+    try:
+        import engine as _engine
+        fix = _engine.fix_arabic
+    except Exception:
+        fix = lambda t: t  # noqa: E731
+    parts, scanned, chars = [], [], 0
+    for p in targets:
+        raw = doc[p].get_text("text", sort=True)
+        if len(raw.strip()) < 20:
+            scanned.append(p + 1)
+        fixed = "\n".join(fix(line) for line in raw.splitlines() if line.strip())
+        chars += len(fixed)
+        parts.append(f"--- صفحة {p + 1} ---\n{fixed}")
+    if chars < 10:
+        raise ToolError("لا يوجد نص مدمج في الملف — جرّب أداة «OCR قابل "
+                        "للبحث» للصفحات الممسوحة")
+    text = "\n\n".join(parts) + "\n"
+    out = text.encode("utf-8-sig")  # BOM so Windows opens Arabic correctly
+    return out, "text.txt", {"pages": len(targets), "chars": chars,
+                             "scanned_pages": scanned, "size": len(out),
+                             "note": f"استُخرج {chars} حرفًا مع إصلاح اللام ألف"}
+
+
+def extract_images_pdf(data, password="", stem="ملف"):
+    doc = _open(data, password)
+    seen, items = set(), []
+    for p in range(doc.page_count):
+        for img in doc[p].get_images(full=True):
+            xref = img[0]
+            if xref in seen:
+                continue
+            seen.add(xref)
+            try:
+                info = doc.extract_image(xref)
+            except Exception:
+                continue
+            raw, ext = info["image"], (info.get("ext") or "png").lower()
+            if ext not in ("png", "jpg", "jpeg"):
+                try:
+                    from PIL import Image
+                    im = Image.open(io.BytesIO(raw))
+                    if im.mode in ("CMYK", "YCbCr"):
+                        im = im.convert("RGB")
+                    elif im.mode not in ("RGB", "RGBA", "L"):
+                        im = im.convert("RGBA")
+                    buf = io.BytesIO()
+                    im.save(buf, "PNG")
+                    raw, ext = buf.getvalue(), "png"
+                except Exception:
+                    continue
+            items.append((f"{stem}-صفحة-{p + 1}-صورة-{len(items) + 1}.{ext}",
+                          raw))
+            if len(items) >= 200:
+                break
+    if not items:
+        raise ToolError("لا توجد صور مدمجة في هذا الملف — جرّب «PDF إلى صور» "
+                        "لتصوير الصفحات")
+    report = {"pages": doc.page_count, "images_extracted": len(items),
+              "note": f"استُخرجت {len(items)} صورة بأصل جودتها"}
+    if len(items) == 1:
+        return items[0][1], f"image.{items[0][0].rsplit('.', 1)[-1]}", report
+    return _zip(items), "images-extracted.zip", report
+
+
+def organize_pdf(data, order="", password=""):
+    """Reorder/duplicate pages: order like '3، 1-2، 2' (order preserved,
+    duplicates allowed — unlike parse_pages which sorts)."""
+    doc = _open(data, password)
+    total = doc.page_count
+    spec = (order or "").translate(_AR_DIGITS).strip()
+    if not spec:
+        raise ToolError("اكتب ترتيب الصفحات الجديد، مثال: 3، 1، 2")
+    seq = []
+    for part in re.split(r"[,،;\s]+", spec):
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d+)-(\d+)", part)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2))
+            step = 1 if a <= b else -1
+            seq.extend(range(a, b + step, step))
+        elif part.isdigit():
+            seq.append(int(part))
+        else:
+            raise ToolError(f"صيغة ترتيب غير صحيحة: «{part}»")
+    if not seq or any(p < 1 or p > total for p in seq):
+        raise ToolError(f"الترتيب يجب أن يكون ضمن صفحات الملف ({total})")
+    if len(seq) > MAX_PAGES:
+        raise ToolError(f"الناتج كبير جدًا — الحد {MAX_PAGES} صفحة")
+    out_doc = pymupdf.open()
+    for p in seq:
+        out_doc.insert_pdf(doc, from_page=p - 1, to_page=p - 1)
+    out = _save(out_doc)
+    return out, "organized.pdf", {"pages_before": total,
+                                  "pages_after": len(seq),
+                                  "order": seq, "size": len(out)}
+
+
+def repair_pdf(data, password=""):
+    """Rebuild a damaged PDF: PyMuPDF repairs broken xref tables on open;
+    we then rewrite every page into a clean new file."""
+    try:
+        doc = pymupdf.open(stream=data, filetype="pdf")
+    except Exception:
+        raise ToolError("تعذر فتح الملف حتى بعد محاولة الإصلاح — "
+                        "قد يكون تالفًا بشدة")
+    was_repaired = bool(getattr(doc, "is_repaired", False))
+    if doc.needs_pass:
+        if not password or not doc.authenticate(password):
+            raise ToolError("الملف محمي — اكتب كلمة مروره أولًا")
+    if doc.page_count == 0:
+        raise ToolError("لم نجد صفحات قابلة للاسترجاع في الملف")
+    if doc.page_count > MAX_PAGES:
+        raise ToolError(f"الملف كبير جدًا — الحد {MAX_PAGES} صفحة")
+    out_doc = pymupdf.open()
+    recovered = 0
+    for p in range(doc.page_count):
+        try:
+            out_doc.insert_pdf(doc, from_page=p, to_page=p)
+            recovered += 1
+        except Exception:
+            continue
+    if recovered == 0:
+        raise ToolError("لم نتمكن من استرجاع أي صفحة")
+    out = _save(out_doc, garbage=4, clean=True)
+    note = ("أُصلح جدول المراجع التالف وأُعيد بناء الملف"
+            if was_repaired else
+            "الملف سليم البنية — أعدنا بناءه نظيفًا من أي بقايا تالفة")
+    return out, "repaired.pdf", {"pages": recovered,
+                                 "pages_before": doc.page_count,
+                                 "was_damaged": was_repaired,
+                                 "size": len(out), "note": note}
+
+
+def ocr_searchable_pdf(data, password=""):
+    """Add an invisible Arabic/English text layer over scanned pages so
+    the PDF becomes searchable/copyable (iLovePDF OCR equivalent)."""
+    try:
+        import engine as _engine
+        tessdata = _engine._tessdata()
+    except Exception:
+        tessdata = None
+    if not tessdata:
+        raise ToolError("OCR غير متاح على هذا الخادم حاليًا")
+    font_path = _arabic_font_path()
+    if not font_path:
+        raise ToolError("خط عربي غير متاح على الخادم")
+    doc = _open(data, password)
+    font = pymupdf.Font(fontfile=font_path)
+    ocr_pages, words = [], 0
+    for p in range(doc.page_count):
+        page = doc[p]
+        if len(page.get_text().strip()) >= 20:
+            continue  # already searchable
+        try:
+            tp = page.get_textpage_ocr(language="ara+eng", dpi=300,
+                                       tessdata=tessdata)
+            d = page.get_text("dict", textpage=tp)
+        except Exception:
+            continue
+        tw = pymupdf.TextWriter(page.rect)
+        page_words = 0
+        for block in d["blocks"]:
+            if block["type"] != 0:
+                continue
+            for line in block["lines"]:
+                for span in line["spans"]:
+                    text = span["text"].strip()
+                    if not text:
+                        continue
+                    origin = span.get("origin") or (span["bbox"][0],
+                                                    span["bbox"][3])
+                    tw.append(pymupdf.Point(*origin), text, font=font,
+                              fontsize=max(6, span.get("size", 11)),
+                              right_to_left=1 if re.search(
+                                  r"[\u0600-\u06ff]", text) else 0)
+                    page_words += len(text.split())
+        if page_words:
+            tw.write_text(page, render_mode=3)  # invisible layer
+            ocr_pages.append(p + 1)
+            words += page_words
+    out = _save(doc)
+    note = (f"أضفنا طبقة نص خفية ({words} كلمة) إلى "
+            f"{len(ocr_pages)} صفحة ممسوحة — صار الملف قابلًا للبحث والنسخ"
+            if ocr_pages else
+            "الملف يحتوي نصًا مدمجًا أصلًا — لا حاجة إلى OCR")
+    return out, "searchable.pdf", {"pages": doc.page_count,
+                                   "ocr_pages": ocr_pages, "words": words,
+                                   "size": len(out), "note": note}
+
+
+def crop_pdf(data, mode="auto", margin_mm=10, password=""):
+    doc = _open(data, password)
+    cropped = 0
+    for p in range(doc.page_count):
+        page = doc[p]
+        r = page.rect
+        if mode == "margins":
+            m = max(0, min(float(margin_mm or 10), 100)) * 72 / 25.4
+            if 2 * m >= min(r.width, r.height):
+                raise ToolError("الهامش أكبر من مقاس الصفحة")
+            box = pymupdf.Rect(r.x0 + m, r.y0 + m, r.x1 - m, r.y1 - m)
+        else:  # auto: union of text/images/drawings + padding
+            box = None
+            for b in page.get_text("blocks"):
+                rect = pymupdf.Rect(b[:4])
+                box = rect if box is None else box | rect
+            for img in page.get_image_info():
+                rect = pymupdf.Rect(img["bbox"])
+                box = rect if box is None else box | rect
+            if box is None or box.is_empty:
+                continue
+            pad = 18
+            box = pymupdf.Rect(max(r.x0, box.x0 - pad),
+                               max(r.y0, box.y0 - pad),
+                               min(r.x1, box.x1 + pad),
+                               min(r.y1, box.y1 + pad))
+        if box.width < r.width - 4 or box.height < r.height - 4:
+            page.set_cropbox(box)
+            cropped += 1
+    out = _save(doc)
+    return out, "cropped.pdf", {"pages": doc.page_count, "cropped": cropped,
+                                "size": len(out),
+                                "note": f"قُصّت {cropped} صفحة"}
+
+
+def redact_pdf(data, terms="", password=""):
+    """Permanently black out every occurrence of the given words/phrases
+    (real redaction: the underlying text is removed, not just covered)."""
+    wanted = [t.strip() for t in re.split(r"[\n,،;]+", terms or "")
+              if t.strip()]
+    if not wanted:
+        raise ToolError("اكتب الكلمة أو العبارة المراد حجبها")
+    doc = _open(data, password)
+    hits = 0
+    for p in range(doc.page_count):
+        page = doc[p]
+        page_hits = 0
+        for term in wanted:
+            for rect in page.search_for(term):
+                page.add_redact_annot(rect, fill=(0, 0, 0))
+                page_hits += 1
+        if page_hits:
+            page.apply_redactions()
+            hits += page_hits
+    if not hits:
+        raise ToolError("لم يُعثر على النص المطلوب داخل الملف — "
+                        "تأكد من كتابته كما يظهر تمامًا")
+    out = _save(doc, garbage=4)
+    return out, "redacted.pdf", {"pages": doc.page_count, "redactions": hits,
+                                 "size": len(out),
+                                 "note": f"حُجب {hits} موضعًا وحُذف نصه نهائيًا"}
+
+
+_OFFICE_EXTS = (".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp",
+                ".rtf", ".txt", ".csv")
+
+
+def office_to_pdf(filename, data):
+    """Word/Excel/PowerPoint -> PDF via headless LibreOffice (free).
+    Requires libreoffice in the server image (see Dockerfile)."""
+    import shutil
+    import subprocess
+    import tempfile
+    ext = os.path.splitext(filename or "")[1].lower()
+    if ext not in _OFFICE_EXTS:
+        raise ToolError("اختر ملف Word أو Excel أو PowerPoint صحيحًا")
+    soffice = shutil.which("soffice") or shutil.which("libreoffice")
+    if not soffice:
+        raise ToolError("تحويل ملفات أوفيس غير متاح على هذا الخادم بعد")
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "input" + ext)
+        with open(src, "wb") as fh:
+            fh.write(data)
+        env = dict(os.environ, HOME=tmp)
+        try:
+            proc = subprocess.run(
+                [soffice, "--headless", "--norestore", "--invisible",
+                 f"-env:UserInstallation=file://{tmp}/profile",
+                 "--convert-to", "pdf", "--outdir", tmp, src],
+                capture_output=True, timeout=120, env=env)
+        except subprocess.TimeoutExpired:
+            raise ToolError("استغرق التحويل وقتًا طويلًا — جرّب ملفًا أصغر")
+        out_path = os.path.join(tmp, "input.pdf")
+        if proc.returncode != 0 or not os.path.exists(out_path):
+            raise ToolError("تعذر تحويل ملف أوفيس — تأكد أنه سليم غير محمي")
+        with open(out_path, "rb") as fh:
+            out = fh.read()
+    try:
+        pages = pymupdf.open(stream=out, filetype="pdf").page_count
+    except Exception:
+        pages = 0
+    return out, "office.pdf", {"pages": pages, "size": len(out),
+                               "note": "حُوّل بمحرك LibreOffice مع خطوط عربية"}
+
+
+
+def thumbnail_pdf(data, password="", width=340):
+    """First-page preview thumbnail (fallback when client-side pdf.js
+    cannot render): PNG base64 + page count. Nothing is stored."""
+    import base64
+    doc = _open(data, password)
+    page = doc[0]
+    zoom = max(0.1, min(2.0, width / max(1.0, page.rect.width)))
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
+    png = pix.tobytes("png")
+    return {"pages": doc.page_count,
+            "thumbnail": base64.b64encode(png).decode("ascii")}
+
+
 # ------------------------------------------------------------- Flask layer
 _MIME = {"pdf": "application/pdf", "zip": "application/zip",
          "png": "image/png", "jpg": "image/jpeg"}
@@ -311,15 +885,21 @@ def register(app, store, public_base):
 
     def one_pdf():
         f = request.files.get("pdf")
-        if not f or not f.filename.lower().endswith(".pdf"):
+        if not f or not f.filename:
             raise ToolError("اختر ملف PDF صحيحًا")
-        return f, f.read()
+        data = f.read()
+        # Judge by content, not name: phones/WhatsApp sometimes hand over
+        # a valid PDF with no .pdf extension.
+        if not _is_pdf_bytes(data):
+            raise ToolError("اختر ملف PDF صحيحًا")
+        return f, data
 
-    def many(field, exts):
+    def many(field, exts, check_ext=True):
         files = [f for f in request.files.getlist(field) if f.filename]
-        for f in files:
-            if not f.filename.lower().endswith(exts):
-                raise ToolError(f"نوع ملف غير مدعوم: {f.filename}")
+        if check_ext:
+            for f in files:
+                if not f.filename.lower().endswith(exts):
+                    raise ToolError(f"نوع ملف غير مدعوم: {f.filename}")
         return [(f.filename, f.read()) for f in files]
 
     @app.route("/api/tools/<tool>", methods=["OPTIONS"])
@@ -332,10 +912,24 @@ def register(app, store, public_base):
         pw = form.get("password", "")
         try:
             if tool == "merge":
-                files = many("pdfs", (".pdf",))
-                data, suffix, report = merge_pdfs(files, pw)
-                name = f"{_stem(files[0][0])}-merged.pdf" if files \
-                    else "merged.pdf"
+                # Stream uploads to temp files and merge from disk: a
+                # 60 MB batch must not sit in RAM three times over.
+                import tempfile
+                uploads = [f for f in request.files.getlist("pdfs")
+                           if f.filename]
+                if len(uploads) < 2:
+                    raise ToolError("اختر ملفين PDF على الأقل للدمج")
+                if len(uploads) > MAX_FILES:
+                    raise ToolError(
+                        f"الحد الأقصى {MAX_FILES} ملفًا في المرة الواحدة")
+                with tempfile.TemporaryDirectory() as td:
+                    paths = []
+                    for i, f in enumerate(uploads):
+                        p = os.path.join(td, f"{i}.pdf")
+                        f.save(p)
+                        paths.append((f.filename, p))
+                    data, suffix, report = merge_pdf_paths(paths, pw)
+                name = f"{_stem(uploads[0].filename)}-merged.pdf"
             elif tool == "split":
                 f, raw = one_pdf()
                 data, suffix, report = split_pdf(
@@ -372,6 +966,78 @@ def register(app, store, public_base):
                     form.get("margin_mm", 0))
                 name = f"{_stem(files[0][0], 'صور')}-{suffix}" if files \
                     else "images.pdf"
+            elif tool == "watermark":
+                f, raw = one_pdf()
+                img = request.files.get("watermark_image")
+                data, suffix, report = watermark_pdf(
+                    raw, form.get("text", ""), form.get("position", "center"),
+                    form.get("opacity", 0.35), form.get("size", 48),
+                    form.get("color", "gray"), form.get("pages", ""), pw,
+                    img.read() if img and img.filename else None)
+                name = f"{_stem(f.filename)}-{suffix}"
+            elif tool == "page-numbers":
+                f, raw = one_pdf()
+                data, suffix, report = page_numbers_pdf(
+                    raw, form.get("position", "bottom-center"),
+                    form.get("format", "arabic"), form.get("digits", "arabic"),
+                    form.get("start", 1),
+                    form.get("skip_first") in ("1", "true", "on"),
+                    form.get("size", 13), pw)
+                name = f"{_stem(f.filename)}-{suffix}"
+            elif tool == "protect":
+                f, raw = one_pdf()
+                data, suffix, report = protect_pdf(
+                    raw, form.get("new_password", ""),
+                    form.get("allow_print", "1") in ("1", "true", "on"),
+                    form.get("allow_copy") in ("1", "true", "on"), pw)
+                name = f"{_stem(f.filename)}-{suffix}"
+            elif tool == "unlock":
+                f, raw = one_pdf()
+                data, suffix, report = unlock_pdf(raw, pw)
+                name = f"{_stem(f.filename)}-{suffix}"
+            elif tool == "extract-text":
+                f, raw = one_pdf()
+                data, suffix, report = extract_text_pdf(
+                    raw, form.get("pages", ""), pw)
+                name = f"{_stem(f.filename)}-{suffix}"
+            elif tool == "extract-images":
+                f, raw = one_pdf()
+                data, suffix, report = extract_images_pdf(
+                    raw, pw, _stem(f.filename))
+                name = f"{_stem(f.filename)}-{suffix}"
+            elif tool == "organize":
+                f, raw = one_pdf()
+                data, suffix, report = organize_pdf(
+                    raw, form.get("order", ""), pw)
+                name = f"{_stem(f.filename)}-{suffix}"
+            elif tool == "repair":
+                f, raw = one_pdf()
+                data, suffix, report = repair_pdf(raw, pw)
+                name = f"{_stem(f.filename)}-{suffix}"
+            elif tool == "ocr-searchable":
+                f, raw = one_pdf()
+                data, suffix, report = ocr_searchable_pdf(raw, pw)
+                name = f"{_stem(f.filename)}-{suffix}"
+            elif tool == "crop":
+                f, raw = one_pdf()
+                data, suffix, report = crop_pdf(
+                    raw, form.get("mode", "auto"),
+                    form.get("margin_mm", 10), pw)
+                name = f"{_stem(f.filename)}-{suffix}"
+            elif tool == "redact":
+                f, raw = one_pdf()
+                data, suffix, report = redact_pdf(
+                    raw, form.get("terms", ""), pw)
+                name = f"{_stem(f.filename)}-{suffix}"
+            elif tool == "office-to-pdf":
+                f = request.files.get("office")
+                if not f or not f.filename:
+                    raise ToolError("اختر ملف أوفيس صحيحًا")
+                data, suffix, report = office_to_pdf(f.filename, f.read())
+                name = f"{_stem(f.filename)}-{suffix}"
+            elif tool == "thumbnail":
+                f, raw = one_pdf()
+                return {"ok": True, **thumbnail_pdf(raw, pw)}
             else:
                 return {"ok": False, "error": "أداة غير معروفة"}, 404
         except ToolError as e:
@@ -384,4 +1050,7 @@ def register(app, store, public_base):
     def tools_index():
         return {"ok": True, "tools": [
             "merge", "split", "compress", "rotate", "pages",
-            "pdf-to-images", "images-to-pdf"]}
+            "pdf-to-images", "images-to-pdf", "watermark", "page-numbers",
+            "protect", "unlock", "extract-text", "extract-images",
+            "organize", "repair", "ocr-searchable", "crop", "redact",
+            "office-to-pdf", "thumbnail"]}
