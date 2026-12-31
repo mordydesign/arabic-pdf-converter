@@ -29,6 +29,18 @@ def seo_context():
     }
 
 
+def public_base():
+    """Absolute base URL as the visitor sees it. Behind Railway's proxy
+    Flask sees plain http, and an http:// download_url is blocked as
+    mixed content by browsers on the https frontend (download silently
+    dies) — so honour X-Forwarded-* and force https off localhost."""
+    host = (request.headers.get("X-Forwarded-Host") or request.host or "").split(",")[0].strip()
+    proto = (request.headers.get("X-Forwarded-Proto") or request.scheme or "https").split(",")[0].strip()
+    if host and not host.startswith(("localhost", "127.0.0.1")):
+        proto = "https"
+    return f"{proto}://{host}" if host else request.url_root.rstrip("/")
+
+
 @app.get("/")
 def index():
     return render_template("index.html")
@@ -41,7 +53,7 @@ def privacy():
 
 @app.get("/robots.txt")
 def robots():
-    base = SITE_URL or request.url_root.rstrip("/")
+    base = SITE_URL or public_base()
     return Response(
         f"User-agent: *\nAllow: /\nDisallow: /download/\nDisallow: /convert\nSitemap: {base}/sitemap.xml\n",
         mimetype="text/plain")
@@ -49,7 +61,7 @@ def robots():
 
 @app.get("/sitemap.xml")
 def sitemap():
-    base = SITE_URL or request.url_root.rstrip("/")
+    base = SITE_URL or public_base()
     urls = "".join(
         f"<url><loc>{base}{p}</loc><changefreq>weekly</changefreq></url>"
         for p in ("/", "/privacy"))
@@ -123,8 +135,9 @@ def api_convert():
     for k in [k for k, v in STORE.items() if v[2] < time.time()]:
         STORE.pop(k, None)
     # Download must point at this engine host, not SITE_URL (which may be
-    # the Cloudflare frontend domain).
-    base = request.url_root.rstrip("/")
+    # the Cloudflare frontend domain), and must be https or the browser
+    # blocks it as mixed content from the https frontend.
+    base = public_base()
     return {
         "ok": True,
         "token": token,
