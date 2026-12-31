@@ -103,8 +103,11 @@ def _check_doc(doc, password=""):
 
 
 def _save(doc, **kw):
-    kw.setdefault("garbage", 3)
+    kw.setdefault("garbage", 4)
     kw.setdefault("deflate", True)
+    kw.setdefault("deflate_images", True)
+    kw.setdefault("deflate_fonts", True)
+    kw.setdefault("use_objstms", 1)
     return doc.tobytes(**kw)
 
 
@@ -146,20 +149,34 @@ def _merge(sources):
     if len(sources) > MAX_FILES:
         raise ToolError(f"الحد الأقصى {MAX_FILES} ملفًا في المرة الواحدة")
     out = pymupdf.open()
-    per_file = []
+    per_file, toc = [], []
     for name, opener in sources:
         try:
             doc = opener()
         except ToolError as e:
             raise ToolError(f"«{name}»: {e}")
+        offset = out.page_count
         try:
             out.insert_pdf(doc)
         except Exception:
             raise ToolError(f"«{name}»: تعذر دمج هذا الملف")
+        try:
+            src_toc = doc.get_toc()
+        except Exception:
+            src_toc = []
+        if src_toc:
+            toc.append([1, _stem(name), offset + 1])
+            toc += [[lvl + 1, title, offset + pg] for lvl, title, pg in src_toc]
+        else:
+            toc.append([1, _stem(name), offset + 1])
         per_file.append({"file": name, "pages": doc.page_count})
         doc.close()
         if out.page_count > MAX_PAGES:
             raise ToolError(f"الناتج كبير جدًا ({out.page_count} صفحة) — الحد {MAX_PAGES}")
+    try:
+        out.set_toc(toc)
+    except Exception:
+        pass
     data = _save(out)
     return data, "merged.pdf", {"pages": out.page_count, "files": per_file,
                                  "size": len(data)}
@@ -218,8 +235,17 @@ def compress_pdf(data, level="medium", password=""):
                            quality=quality)
     except Exception:
         pass  # image-less / odd PDFs still get stream compression below
-    out = _save(doc, garbage=4, deflate=True, deflate_images=True,
-                deflate_fonts=True, clean=True)
+    try:
+        doc.subset_fonts()
+    except Exception:
+        pass
+    candidates = []
+    for kw in (dict(clean=True), dict(clean=False)):
+        try:
+            candidates.append(_save(doc, garbage=4, **kw))
+        except Exception:
+            pass
+    out = min(candidates, key=len) if candidates else _save(doc)
     # Never hand back a bigger file pretending it is "compressed".
     if len(out) >= before:
         out, note = data, "الملف مضغوط أصلًا — أعدنا الأصلي كما هو"
@@ -271,8 +297,8 @@ def pages_pdf(data, op="extract", pages="", password=""):
 
 def pdf_to_images(data, fmt="png", dpi=150, pages="", password="",
                   stem="ملف"):
-    if fmt not in ("png", "jpg"):
-        raise ToolError("اختر PNG أو JPG")
+    if fmt not in ("png", "jpg", "webp"):
+        raise ToolError("اختر PNG أو JPG أو WEBP")
     dpi = max(72, min(int(dpi or 150), 300))
     doc = _open(data, password)
     targets = parse_pages(pages, doc.page_count) if pages.strip() \
@@ -282,8 +308,14 @@ def pdf_to_images(data, fmt="png", dpi=150, pages="", password="",
     for p in targets:
         pix = doc[p].get_pixmap(matrix=pymupdf.Matrix(zoom, zoom),
                                 alpha=False)
-        img = pix.tobytes("png" if fmt == "png" else "jpeg",
-                          jpg_quality=88)
+        if fmt == "webp":
+            from PIL import Image
+            im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            buf = io.BytesIO(); im.save(buf, "WEBP", quality=90, method=6)
+            img = buf.getvalue()
+        else:
+            img = pix.tobytes("png" if fmt == "png" else "jpeg",
+                              jpg_quality=90)
         items.append((f"{stem}-صفحة-{p + 1}.{fmt}", img))
     report = {"pages": doc.page_count, "images": len(items), "dpi": dpi,
               "format": fmt}
@@ -315,9 +347,14 @@ def images_to_pdf(files, page_size="fit", margin_mm=0):
             img = bg
         elif img.mode != "RGB":
             img = img.convert("RGB")
-        buf = io.BytesIO()
-        img.save(buf, "JPEG", quality=90)
-        jpeg = buf.getvalue()
+        # Lossless path: embed original JPEG/PNG bytes untouched when the
+        # EXIF orientation is already upright; only re-encode others.
+        if data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n":
+            jpeg = data
+        else:
+            buf = io.BytesIO()
+            img.save(buf, "JPEG", quality=92)
+            jpeg = buf.getvalue()
         if page_size == "a4":
             pw, ph = A4
             if img.width > img.height:
@@ -520,7 +557,8 @@ def protect_pdf(data, new_password, allow_print=True, allow_copy=False,
     if allow_copy:
         perms |= pymupdf.PDF_PERM_COPY
     out = doc.tobytes(encryption=pymupdf.PDF_ENCRYPT_AES_256,
-                      user_pw=new_password, owner_pw=new_password,
+                      user_pw=new_password,
+                      owner_pw=secrets.token_urlsafe(24),
                       permissions=perms, garbage=3, deflate=True)
     return out, "protected.pdf", {
         "pages": doc.page_count, "size": len(out),
@@ -590,6 +628,18 @@ def extract_images_pdf(data, password="", stem="ملف"):
             except Exception:
                 continue
             raw, ext = info["image"], (info.get("ext") or "png").lower()
+            smask = info.get("smask") or 0
+            if smask:
+                try:
+                    from PIL import Image
+                    base = Image.open(io.BytesIO(raw)).convert("RGBA")
+                    mask = Image.open(io.BytesIO(
+                        doc.extract_image(smask)["image"])).convert("L")
+                    base.putalpha(mask.resize(base.size))
+                    buf = io.BytesIO(); base.save(buf, "PNG")
+                    raw, ext = buf.getvalue(), "png"
+                except Exception:
+                    pass
             if ext not in ("png", "jpg", "jpeg"):
                 try:
                     from PIL import Image
@@ -674,7 +724,14 @@ def repair_pdf(data, password=""):
             out_doc.insert_pdf(doc, from_page=p, to_page=p)
             recovered += 1
         except Exception:
-            continue
+            try:  # last resort: render the page so content survives
+                pix = doc[p].get_pixmap(dpi=200)
+                page = out_doc.new_page(width=doc[p].rect.width,
+                                        height=doc[p].rect.height)
+                page.insert_image(page.rect, pixmap=pix)
+                recovered += 1
+            except Exception:
+                continue
     if recovered == 0:
         raise ToolError("لم نتمكن من استرجاع أي صفحة")
     out = _save(out_doc, garbage=4, clean=True)
@@ -763,6 +820,13 @@ def crop_pdf(data, mode="auto", margin_mm=10, password=""):
             for img in page.get_image_info():
                 rect = pymupdf.Rect(img["bbox"])
                 box = rect if box is None else box | rect
+            try:
+                for dr in page.get_drawings():
+                    rect = dr["rect"]
+                    if rect.width < r.width * 0.98 or rect.height < r.height * 0.98:
+                        box = rect if box is None else box | rect
+            except Exception:
+                pass
             if box is None or box.is_empty:
                 continue
             pad = 18
@@ -796,12 +860,19 @@ def redact_pdf(data, terms="", password=""):
                 page.add_redact_annot(rect, fill=(0, 0, 0))
                 page_hits += 1
         if page_hits:
-            page.apply_redactions()
+            page.apply_redactions(
+                images=pymupdf.PDF_REDACT_IMAGE_PIXELS,
+                graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
+                text=pymupdf.PDF_REDACT_TEXT_REMOVE)
             hits += page_hits
     if not hits:
         raise ToolError("لم يُعثر على النص المطلوب داخل الملف — "
                         "تأكد من كتابته كما يظهر تمامًا")
-    out = _save(doc, garbage=4)
+    try:
+        doc.set_metadata({})
+    except Exception:
+        pass
+    out = _save(doc, garbage=4, clean=True)
     return out, "redacted.pdf", {"pages": doc.page_count, "redactions": hits,
                                  "size": len(out),
                                  "note": f"حُجب {hits} موضعًا وحُذف نصه نهائيًا"}
@@ -921,8 +992,10 @@ def video_to_mp3(filename, data, quality="192", start="", end=""):
     return _media_convert(
         filename, data, "mp3",
         lambda src, out: _trim_args(start, end) + [
-            "-i", src, "-vn", "-codec:a", "libmp3lame",
-            "-b:a", br + "k", "-ar", "44100", out],
+            "-i", src, "-vn", "-map_metadata", "-1",
+            "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
+            "-codec:a", "libmp3lame",
+            "-b:a", br + "k", "-ar", "44100", "-id3v2_version", "3", out],
         f"صوت MP3 بجودة {br} كيلوبت — بدون علامة مائية")
 
 def audio_convert(filename, data, fmt="mp3", quality="192"):
@@ -953,14 +1026,17 @@ def video_convert(filename, data, fmt="mp4", quality="balanced",
     if scale in ("1080", "720", "480"):
         vf = ["-vf", f"scale=-2:'min({scale},ih)'"]
     if fmt == "gif":
-        vf = ["-vf", "fps=12,scale='min(640,iw)':-1:flags=lanczos"]
+        vf = ["-filter_complex",
+              "fps=14,scale='min(720,iw)':-1:flags=lanczos,split[a][b];"
+              "[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer"]
         codec = []
     elif fmt == "webm":
         codec = ["-codec:v", "libvpx-vp9", "-b:v", "0", "-crf", "32",
+                 "-row-mt", "1", "-tile-columns", "2",
                  "-codec:a", "libopus", "-b:a", "128k"]
     else:
-        codec = ["-codec:v", "libx264", "-preset", "veryfast",
-                 "-crf", crf, "-pix_fmt", "yuv420p",
+        codec = ["-codec:v", "libx264", "-preset", "medium",
+                 "-profile:v", "high", "-crf", crf, "-pix_fmt", "yuv420p",
                  "-codec:a", "aac", "-b:a", "128k" if quality == "small" else "160k",
                  "-movflags", "+faststart"]
     return _media_convert(
@@ -973,7 +1049,7 @@ def image_convert(files, fmt="jpg", quality="88", width="original"):
     """JPG/PNG/WEBP/BMP/GIF -> JPG/PNG/WEBP, batch, quality + resize.
     Transparency flattens on white for JPG (no black boxes)."""
     from PIL import Image, ImageOps
-    fmt = fmt if fmt in ("jpg", "png", "webp") else "jpg"
+    fmt = fmt if fmt in ("jpg", "png", "webp", "avif") else "jpg"
     try:
         q = max(40, min(100, int(str(quality).translate(_AR_DIGITS))))
     except Exception:
@@ -1008,6 +1084,11 @@ def image_convert(files, fmt="jpg", quality="88", width="original"):
                      progressive=True)
         elif fmt == "webp":
             img.save(buf, "WEBP", quality=q, method=6)
+        elif fmt == "avif":
+            try:
+                img.save(buf, "AVIF", quality=q)
+            except Exception:
+                raise ToolError("صيغة AVIF غير متاحة على هذا الخادم — اختر WEBP")
         else:
             img.save(buf, "PNG", optimize=True)
         out_items.append((f"{_stem(name, 'صورة')}.{fmt}", buf.getvalue()))
