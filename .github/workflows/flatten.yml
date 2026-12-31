@@ -1,0 +1,23 @@
+name: flatten
+on:
+  push:
+    paths: ['.github/workflows/flatten.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  flatten:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          if [ -d arabic-converter-server ]; then
+            cp -a arabic-converter-server/. .
+            rm -rf arabic-converter-server
+            rm -f .github/workflows/flatten.yml
+            git config user.name "github-actions"
+            git config user.email "github-actions@github.com"
+            git add -A
+            git commit -m "Move converter files to root" || echo "no changes"
+            git push
+          fi
