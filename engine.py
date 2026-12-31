@@ -887,8 +887,9 @@ def _pptx_textbox(slide, x, y, w, h, text, size, bold, italic, color,
     tb = slide.shapes.add_textbox(PEmu(int(x*EMU_PT)), PEmu(int(y*EMU_PT)),
                                   PEmu(int(max(w, 10)*EMU_PT)),
                                   PEmu(int(max(h, 10)*EMU_PT)))
+    tb.name = "مربع نص"
     tf = tb.text_frame
-    tf.word_wrap = False
+    tf.word_wrap = True
     tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
     tf.vertical_anchor = MSO_ANCHOR.MIDDLE
     p = tf.paragraphs[0]
@@ -900,9 +901,706 @@ def _pptx_textbox(slide, x, y, w, h, text, size, bold, italic, color,
         tb.rotation = rotation
     return tb
 
+# ---- grouped native text: one text frame per visual text block ----
+# A slide whose design has 4 text boxes must come out with ~4 text boxes,
+# each holding several paragraphs/runs — never one box per span/line and
+# never text rendered inside a picture.
+
+def _frag_style(s):
+    return {"size": s["size"],
+            "bold": "Bold" in s["font"] or bool(s.get("flags", 0) & 16),
+            "italic": ("Italic" in s["font"] or "Oblique" in s["font"]
+                       or bool(s.get("flags", 0) & 2)),
+            "color": _color_hex(s.get("color", 0))}
+
+def _pptx_lines(page, exclude_rects, ocr_spans=None):
+    """Visual text lines with styled runs, block id and enclosing shape.
+
+    PDF span fragments sitting on the same visual row (a heading split
+    into '3' + '-' + words) are merged back into one line; separate
+    columns on the same row stay separate lines.
+    """
+    frags = []
+    if ocr_spans is not None:
+        for s, dirv in ocr_spans:
+            frags.append({"text": s["text"], "bbox": tuple(s["bbox"]),
+                          "dir": dirv, "block": -1, "line_id": None,
+                          **_frag_style(s)})
+    else:
+        for bi, b in enumerate(page.get_text("dict")["blocks"]):
+            if b["type"] != 0:
+                continue
+            for li, l in enumerate(b["lines"]):
+                for s in l["spans"]:
+                    if s["text"].strip():
+                        frags.append({"text": s["text"],
+                                      "bbox": tuple(s["bbox"]),
+                                      "dir": l["dir"], "block": bi,
+                                      "line_id": (bi, li),
+                                      **_frag_style(s)})
+    frags = [f for f in frags if not any(
+        tr.x0-2 <= (f["bbox"][0]+f["bbox"][2])/2 <= tr.x1+2 and
+        tr.y0-2 <= (f["bbox"][1]+f["bbox"][3])/2 <= tr.y1+2
+        for tr in exclude_rects)]
+    drawings = page.get_drawings()
+    page_area = page.rect.width * page.rect.height
+    def enclosing(cx, cy, lw):
+        best = None
+        for dr in drawings:
+            r = dr["rect"]
+            if not dr.get("fill"):
+                continue
+            if r.x0-2 <= cx <= r.x1+2 and r.y0-2 <= cy <= r.y1+2 \
+                    and r.width >= lw*0.92 and r.height >= 14 \
+                    and r.get_area() < 0.55*page_area:
+                if best is None or r.get_area() < best.get_area():
+                    best = r
+        if best is None:
+            return None
+        return tuple(round(v) for v in (best.x0, best.y0, best.x1, best.y1))
+    for f in frags:
+        fx0, fy0, fx1, fy1 = f["bbox"]
+        f["shape"] = enclosing((fx0+fx1)/2, (fy0+fy1)/2, fx1-fx0)
+    horiz = [f for f in frags if abs(f["dir"][1]) <= 0.5]
+    vert = [f for f in frags if abs(f["dir"][1]) > 0.5]
+    rows = []
+    for f in sorted(horiz, key=lambda f: ((f["bbox"][1]+f["bbox"][3])/2,
+                                          -f["bbox"][0])):
+        placed = False
+        for row in rows:
+            y0 = min(x["bbox"][1] for x in row)
+            y1 = max(x["bbox"][3] for x in row)
+            ov = min(y1, f["bbox"][3]) - max(y0, f["bbox"][1])
+            if ov < 0.45 * min(y1-y0, f["bbox"][3]-f["bbox"][1]):
+                continue
+            if f["shape"] is not None and any(
+                    x["shape"] is not None and x["shape"] != f["shape"]
+                    for x in row):
+                continue  # neighbouring cards/columns on the same row
+            gap = min(abs(f["bbox"][0]-x["bbox"][2]) if f["bbox"][0] >= x["bbox"][2]
+                      else abs(x["bbox"][0]-f["bbox"][2]) if x["bbox"][0] >= f["bbox"][2]
+                      else 0 for x in row)
+            same_pdf_line = f.get("line_id") is not None and any(
+                x.get("line_id") == f["line_id"] for x in row)
+            if same_pdf_line or gap <= max(20.0, 1.5*f["size"]):
+                row.append(f); placed = True; break
+        if not placed:
+            rows.append([f])
+    lines = []
+    for row in rows:
+        x0 = min(f["bbox"][0] for f in row); x1 = max(f["bbox"][2] for f in row)
+        y0 = min(f["bbox"][1] for f in row); y1 = max(f["bbox"][3] for f in row)
+        raw = " ".join(f["text"] for f in row)
+        rtl = _is_arabic(raw)
+        ordered = sorted(row, key=lambda f: -f["bbox"][0] if rtl else f["bbox"][0])
+        runs = []
+        for i, f in enumerate(ordered):
+            t = fix_arabic(f["text"])
+            if not t:
+                continue
+            if i and runs:
+                prev = ordered[i-1]
+                gap = (prev["bbox"][0]-f["bbox"][2]) if rtl else \
+                      (f["bbox"][0]-prev["bbox"][2])
+                if gap > 0.16*f["size"] and not runs[-1]["text"].endswith(" ") \
+                        and not t.startswith(("،", ".", "؛", ":", ")", "٪", "%")):
+                    runs[-1]["text"] += " "
+            runs.append({"text": t, "size": f["size"], "bold": f["bold"],
+                         "italic": f["italic"], "color": f["color"]})
+        if not runs:
+            continue
+        text = fix_arabic("".join(r["text"] for r in runs))
+        lines.append({
+            "runs": runs, "text": text, "bbox": (x0, y0, x1, y1),
+            "size": max(f["size"] for f in row),
+            "bold": any(f["bold"] for f in row),
+            "color": max(row, key=lambda f: len(f["text"]))["color"],
+            "block": row[0]["block"] if len({f["block"] for f in row}) == 1 else -2,
+            "shape": (row[0]["shape"] if len({f["shape"] for f in row}) == 1
+                      else enclosing((x0+x1)/2, (y0+y1)/2, x1-x0)),
+            "vertical": False, "rtl": rtl})
+    for f in vert:
+        t = fix_arabic(f["text"])
+        if not t:
+            continue
+        x0, y0, x1, y1 = f["bbox"]
+        lines.append({
+            "runs": [{"text": t, "size": f["size"], "bold": f["bold"],
+                      "italic": f["italic"], "color": f["color"]}],
+            "text": t, "bbox": f["bbox"], "size": f["size"],
+            "bold": f["bold"], "color": f["color"], "block": f["block"],
+            "shape": enclosing((x0+x1)/2, (y0+y1)/2, 10),
+            "vertical": True, "rtl": _is_arabic(t)})
+    return sorted(lines, key=lambda l: (l["bbox"][1], -l["bbox"][0]))
+
+_HEADING_START = re.compile(
+    r"^[:.)\-]?\s*(س\s?\d+|\d+\s*س)\b|^\d+\s*[-.)]\s|"
+    r"^\(\s*\d+\s*\)|^(السؤال|المحور|الدرس|الوحدة|الفصل|الباب)\b")
+
+def _group_lines(lines, separators=()):
+    """Greedy column-aware grouping of lines into text blocks.
+
+    Lines join the nearest open group above them when they are close
+    vertically, overlap or share an edge horizontally, and have a
+    compatible size — or when they sit in the same filled card / PDF
+    block. A large gap, a heading start, a big size jump or a different
+    enclosing card starts a new box. Columns never merge through a
+    full-width line: overlap is judged against the group's last line.
+    """
+    groups = []
+    for line in lines:
+        if line["vertical"]:
+            groups.append({"lines": [line], "bbox": line["bbox"],
+                           "shape": line["shape"], "vertical": True})
+            continue
+        x0, y0, x1, y1 = line["bbox"]
+        best, best_score = None, None
+        for g in groups:
+            if g["vertical"]:
+                continue
+            last = g["lines"][-1]
+            lx0, ly0, lx1, ly1 = last["bbox"]
+            if y0 < ly0 - 2:
+                continue
+            gap = y0 - ly1
+            size = max(line["size"], last["size"])
+            same_shape = line["shape"] is not None and \
+                line["shape"] == g["shape"]
+            # stacked cells of one column (same card x-range) still form
+            # one column text box; side-by-side cards never merge
+            column_cells = (
+                line["shape"] is not None and g["shape"] is not None
+                and abs(line["shape"][0]-g["shape"][0]) <= 14
+                and abs(line["shape"][2]-g["shape"][2]) <= 14
+                and line["shape"][1] >= g["shape"][3] - 4)
+            if line["shape"] is not None and g["shape"] is not None \
+                    and not same_shape and not column_cells:
+                continue
+            if any(ly1 - 2 <= sy <= y0 + 2 and sx0 < x1 and sx1 > x0
+                   for sx0, sy, sx1 in separators):
+                continue  # a ruled separator starts a new block
+            same_block = line["block"] >= 0 and line["block"] == last["block"]
+            bullet = bool(re.match(r"^[•·▪◦\-–—*]\s", line["text"])) or \
+                bool(re.match(r"^[•·▪◦\-–—*]\s", last["text"]))
+            max_gap = size * (1.6 if same_shape else
+                              1.35 if (same_block or bullet) else 0.92)
+            if gap > max_gap or gap < -0.6*size:
+                continue
+            if column_cells and not same_shape and gap > 1.25*size:
+                continue
+            overlap = min(x1, lx1) - max(x0, lx0)
+            ratio = overlap / max(min(x1-x0, lx1-lx0), 1)
+            edge = min(abs(x1-lx1), abs(x0-lx0),
+                       abs((x0+x1)/2-(lx0+lx1)/2))
+            if ratio < 0.16 and edge > max(16.0, 0.9*size) and not same_shape:
+                continue
+            sratio = max(line["size"], last["size"]) / \
+                max(min(line["size"], last["size"]), 1)
+            if sratio > (2.3 if (same_shape or same_block) else 1.5):
+                continue
+            if sratio >= 1.38 and line["bold"] != last["bold"] \
+                    and not (same_shape or same_block):
+                continue  # title band vs body text: separate boxes
+            if _HEADING_START.match(line["text"]) and gap > 0.3*size \
+                    and not (same_shape or same_block):
+                continue  # new numbered question / section
+            score = abs(gap) + 0.35*edge + (0 if same_shape else 6) \
+                + (0 if same_block else 3)
+            if best_score is None or score < best_score:
+                best, best_score = g, score
+        if best is None:
+            groups.append({"lines": [line], "bbox": line["bbox"],
+                           "shape": line["shape"], "vertical": False})
+        else:
+            best["lines"].append(line)
+            bx0, by0, bx1, by1 = best["bbox"]
+            best["bbox"] = (min(bx0, x0), min(by0, y0),
+                            max(bx1, x1), max(by1, y1))
+            if best["shape"] is None or line["shape"] is not None:
+                best["shape"] = line["shape"] or best["shape"]
+    return groups
+
+def _pptx_group_box(slide, group, tx, ty, scale, report, page_w=10**9):
+    """One native text frame for a whole block: a paragraph per visual
+    line, styled runs inside, RTL. The box is expanded into free space
+    and each paragraph gets a one-sided inset, so a substituted wider
+    font extends into the expansion instead of wrapping/overlapping,
+    while its anchored edge (right for Arabic, centre for titles)
+    stays exactly where the PDF put it."""
+    from pptx.util import Emu as PEmu, Pt as PPt
+    from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
+    lines = group["lines"]
+    if group["vertical"]:
+        line = lines[0]
+        x0, y0, x1, y1 = line["bbox"]
+        colw = max(x1-x0, 30)
+        if group["shape"]:
+            colw = max(colw, group["shape"][2]-group["shape"][0])
+            cx = (group["shape"][0]+group["shape"][2])/2
+        else:
+            cx = (x0+x1)/2
+        run = line["runs"][0]
+        _pptx_textbox(slide, tx(cx)-(y1-y0)*scale/2,
+                      ty((y0+y1)/2)-colw*scale/2,
+                      (y1-y0+30)*scale, colw*scale, line["text"],
+                      min(line["size"]*0.92, colw*0.55)*scale,
+                      run["bold"], run["italic"], run["color"],
+                      rotation=270, font=VERT_FONT)
+        report["texts"].append(line["text"])
+        return
+    gx0, gy0, gx1, gy1 = group["bbox"]
+    # expand: to the enclosing card when there is one, else into the
+    # surrounding free space; never past the page edge
+    bx0, bx1 = gx0, gx1
+    if group["shape"] and group["shape"][2]-group["shape"][0] > gx1-gx0:
+        bx0, bx1 = group["shape"][0], group["shape"][2]
+    expand = 0.30*(gx1-gx0) + 18
+    bx0 = max(0.0, min(bx0, gx0-expand))
+    bx1 = min(page_w, max(bx1, gx1+expand))
+    max_line_w = max(l["bbox"][2]-l["bbox"][0] for l in lines)
+    if bx1-bx0 < 1.35*max_line_w:  # room for a wider substituted font
+        need = 1.35*max_line_w - (bx1-bx0)
+        bx0 = max(0.0, bx0-need/2); bx1 = min(page_w, bx1+need/2)
+    tb = slide.shapes.add_textbox(
+        PEmu(int(tx(bx0)*EMU_PT)), PEmu(int(ty(gy0-3)*EMU_PT)),
+        PEmu(int((bx1-bx0)*scale*EMU_PT)),
+        PEmu(int((gy1-gy0+10)*scale*EMU_PT)))
+    tb.name = "مربع نص"
+    tf = tb.text_frame
+    tf.word_wrap = True
+    tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
+    tf.vertical_anchor = MSO_ANCHOR.TOP
+    for i, line in enumerate(lines):
+        x0, y0, x1, y1 = line["bbox"]
+        p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
+        left_in, right_in = x0-gx0, gx1-x1
+        centered = abs(left_in-right_in) < max(18, 0.12*(gx1-gx0)) \
+            and left_in > 14
+        if centered:
+            p.alignment = PP_ALIGN.CENTER
+            diff = (bx0+bx1)/2 - (x0+x1)/2
+            mar_l, mar_r = (0.0, 2*diff) if diff > 0 else (-2*diff, 0.0)
+            if line["rtl"]:
+                mar_l, mar_r = mar_r, mar_l
+        elif line["rtl"]:
+            p.alignment = PP_ALIGN.RIGHT
+            # marL is the leading margin: on the right for RTL text
+            mar_l, mar_r = max(bx1-x1, 0.0), 0.0
+        else:
+            p.alignment = PP_ALIGN.LEFT
+            mar_l, mar_r = max(x0-bx0, 0.0), 0.0
+        pPr = p._p.get_or_add_pPr()
+        pPr.set('rtl', '1' if line["rtl"] else '0')
+        pPr.set('marL', str(int(mar_l*scale*EMU_PT)))
+        pPr.set('marR', str(int(mar_r*scale*EMU_PT)))
+        # Arial/Liberation Arabic renders ~12% wider than most PDF
+        # fonts (bold ~35% wider); these factors keep the rendered
+        # width at the original width instead of wrapping.
+        shrink = 0.74 if line["bold"] else 0.88
+        avail = (bx1-bx0-mar_l-mar_r)
+        est = sum(0.22 if ch == " " else 0.44 for ch in line["text"]) \
+            * line["size"] * shrink
+        if est > avail and avail > 20:
+            shrink *= avail/est
+        shrink = max(shrink, 0.62)
+        if i+1 < len(lines):
+            pitch = lines[i+1]["bbox"][1] - y0
+            if pitch > 2:
+                # rendered pitch = 1.17 * font * spacing; solve for
+                # spacing so paragraphs land on their PDF rows
+                p.line_spacing = min(max(
+                    pitch/(1.17*line["size"]*shrink), 0.85), 1.9)
+            p.space_after = PPt(0)
+        for r in line["runs"]:
+            _pptx_set_run(p.add_run(), r["text"],
+                          max(r["size"]*shrink*scale, 6),
+                          r["bold"], r["italic"], r["color"])
+        report["texts"].append(line["text"])
+
+def _rgb_hex(rgb):
+    return "".join(f"{int(round(max(0, min(1, v))*255)):02X}" for v in rgb[:3])
+
+def _set_fill_alpha(shape, opacity):
+    try:
+        clr = shape.fill.fore_color._xFill.find(qn('a:solidFill')) \
+            .find(qn('a:srgbClr'))
+        alpha = OxmlElement('a:alpha')
+        alpha.set('val', str(int(opacity*100000)))
+        clr.append(alpha)
+    except Exception:
+        pass
+
+def _pptx_native_shapes(slide, page, tx, ty, scale, exclude_rects, report, lines=()):
+    """Vector art as native PowerPoint shapes (rect / rounded / oval /
+    line / freeform) with fill, stroke, width and dash preserved.
+    Nothing is rasterised; only unusable micro-detail is dropped."""
+    from pptx.util import Emu as PEmu, Pt as PPt
+    from pptx.dml.color import RGBColor as PRGB
+    from pptx.enum.shapes import MSO_SHAPE, MSO_CONNECTOR
+    from pptx.enum.dml import MSO_LINE_DASH_STYLE as MSO_LINE
+    page_area = page.rect.width * page.rect.height
+    cands, seen = [], set()
+    for dr in page.get_drawings():
+        r = dr["rect"]
+        if r.get_area() > 0.92*page_area:
+            continue  # page background -> slide background fill
+        if r.width < 3 and r.height < 3:
+            continue
+        if (r.width < 1.6 or r.height < 1.6) and max(r.width, r.height) < 18:
+            continue
+        if any(r.intersects(tr) and (r & tr).get_area() > 0.6*r.get_area()
+               for tr in exclude_rects):
+            continue  # table grid: the native table draws it
+        if (r.width < 3 or r.height < 3) and any(
+                tr.x0-3 <= (r.x0+r.x1)/2 <= tr.x1+3 and
+                tr.y0-3 <= (r.y0+r.y1)/2 <= tr.y1+3
+                for tr in exclude_rects):
+            continue  # table border line
+        if not dr.get("fill") and not dr.get("color"):
+            continue
+        key = (round(r.x0), round(r.y0), round(r.x1), round(r.y1),
+               str(dr.get("fill")), str(dr.get("color")),
+               tuple(it[0] for it in dr.get("items", []))[:6])
+        if key in seen:
+            continue
+        seen.add(key)
+        cands.append(dr)
+    if len(cands) > 280:  # dense vector pattern: keep the visible mass
+        keep = sorted(cands, key=lambda d: -d["rect"].get_area())[:280]
+        report["skipped_shapes"] = report.get("skipped_shapes", 0) + \
+            len(cands) - len(keep)
+        keep_ids = {id(d) for d in keep}
+        cands = [d for d in cands if id(d) in keep_ids]
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(2, 2))
+    def fill_visibility(r, hexcol):
+        """(border_matches, interior_matches) of the fill colour in the
+        rendered page. A shape hidden under a background image matches
+        nowhere; a ring/outline path matches only at its border."""
+        target = tuple(int(hexcol[i:i+2], 16) for i in (0, 2, 4))
+        border = interior = 0
+        for fy in (0.06, 0.28, 0.5, 0.72, 0.94):
+            for fx in (0.06, 0.28, 0.5, 0.72, 0.94):
+                c = _sample_color(page, r.x0+fx*r.width,
+                                  r.y0+fy*r.height, pix)
+                if not c:
+                    continue
+                rgb = tuple(int(c[i:i+2], 16) for i in (0, 2, 4))
+                if sum(abs(a-b) for a, b in zip(rgb, target)) < 110:
+                    if fx in (0.06, 0.94) or fy in (0.06, 0.94):
+                        border += 1
+                    else:
+                        interior += 1
+        return border, interior
+    made = 0
+    for dr in cands:
+        r = dr["rect"]
+        items = dr.get("items", [])
+        kinds = [it[0] for it in items]
+        outline_only = False
+        if dr.get("fill") and r.width > 14 and r.height > 8:
+            border_m, interior_m = fill_visibility(r, _rgb_hex(dr["fill"]))
+            if border_m == 0 and interior_m == 0:
+                report["skipped_shapes"] = \
+                    report.get("skipped_shapes", 0) + 1
+                continue  # hidden under a background layer in the PDF
+            if interior_m == 0 and border_m >= 2:
+                outline_only = True  # ring around text, not a panel
+            fill_hex = _rgb_hex(dr["fill"])
+            for l in lines:
+                if l["bbox"][0] < r.x1 and l["bbox"][2] > r.x0 and \
+                        l["bbox"][1] < r.y1 and l["bbox"][3] > r.y0 and any(
+                        sum(abs(int(fill_hex[i:i+2], 16)
+                                - int(run["color"][i:i+2], 16))
+                            for i in (0, 2, 4)) < 90
+                        for run in l["runs"]):
+                    # text in the fill colour would be invisible on a
+                    # solid panel: this path is its outline ring
+                    outline_only = True
+                    break
+        try:
+            if (r.height < 3 or r.width < 3) and dr.get("fill") \
+                    and not dr.get("color"):
+                shp = slide.shapes.add_connector(
+                    MSO_CONNECTOR.STRAIGHT,
+                    PEmu(int(tx(r.x0)*EMU_PT)),
+                    PEmu(int(ty((r.y0+r.y1)/2)*EMU_PT)),
+                    PEmu(int(tx(r.x1)*EMU_PT)),
+                    PEmu(int(ty((r.y0+r.y1)/2)*EMU_PT)))
+                hexcol = _rgb_hex(dr["fill"])
+                shp.line.color.rgb = PRGB(int(hexcol[0:2], 16),
+                                          int(hexcol[2:4], 16),
+                                          int(hexcol[4:6], 16))
+                shp.line.width = PPt(0.9*scale)
+                if len(items) > 2:
+                    shp.line.dash_style = MSO_LINE.DASH
+                shp.name = "شكل"
+                made += 1
+                continue
+            if kinds and all(k == "l" for k in kinds) and len(items) == 1:
+                p1, p2 = items[0][1], items[0][2]
+                shp = slide.shapes.add_connector(
+                    MSO_CONNECTOR.STRAIGHT,
+                    PEmu(int(tx(p1.x)*EMU_PT)), PEmu(int(ty(p1.y)*EMU_PT)),
+                    PEmu(int(tx(p2.x)*EMU_PT)), PEmu(int(ty(p2.y)*EMU_PT)))
+            elif kinds and all(k == "l" for k in kinds) and len(items) <= 40 \
+                    and dr.get("fill"):
+                pts = [(items[0][1].x*scale, items[0][1].y*scale)]
+                pts += [(it[2].x*scale, it[2].y*scale) for it in items]
+                fb = slide.shapes.build_freeform(
+                    PEmu(int(tx(pts[0][0]/scale)*EMU_PT)),
+                    PEmu(int(ty(pts[0][1]/scale)*EMU_PT)), scale=EMU_PT)
+                fb.add_line_segments(
+                    [(PEmu(int(tx(px/scale)*EMU_PT)),
+                      PEmu(int(ty(py/scale)*EMU_PT))) for px, py in pts[1:]],
+                    close=True)
+                shp = fb.convert_to_shape()
+            else:
+                if "c" in kinds and 0.62 < r.width/max(r.height, 1) < 1.6 \
+                        and "re" not in kinds and "l" not in kinds:
+                    kind = MSO_SHAPE.OVAL
+                elif "c" in kinds and "re" not in kinds:
+                    kind = MSO_SHAPE.ROUNDED_RECTANGLE
+                else:
+                    kind = MSO_SHAPE.RECTANGLE
+                shp = slide.shapes.add_shape(
+                    kind, PEmu(int(tx(r.x0)*EMU_PT)),
+                    PEmu(int(ty(r.y0)*EMU_PT)),
+                    PEmu(int(max(r.width, 1)*scale*EMU_PT)),
+                    PEmu(int(max(r.height, 1)*scale*EMU_PT)))
+                if kind == MSO_SHAPE.ROUNDED_RECTANGLE:
+                    try:
+                        shp.adjustments[0] = 0.5 if outline_only else 0.08
+                    except Exception:
+                        pass
+            shp.name = "شكل"
+            made += 1
+            if outline_only:
+                shp.fill.background()
+                hexcol = _rgb_hex(dr["fill"])
+                shp.line.color.rgb = PRGB(int(hexcol[0:2], 16),
+                                          int(hexcol[2:4], 16),
+                                          int(hexcol[4:6], 16))
+                shp.line.width = PPt(1.6*scale)
+            elif dr.get("fill"):
+                hexcol = _rgb_hex(dr["fill"])
+                shp.fill.solid()
+                shp.fill.fore_color.rgb = PRGB(int(hexcol[0:2], 16),
+                                               int(hexcol[2:4], 16),
+                                               int(hexcol[4:6], 16))
+                op = dr.get("fill_opacity")
+                if op is not None and op < 0.98:
+                    _set_fill_alpha(shp, op)
+            else:
+                shp.fill.background()
+            if outline_only:
+                pass
+            elif dr.get("color"):
+                hexcol = _rgb_hex(dr["color"])
+                shp.line.color.rgb = PRGB(int(hexcol[0:2], 16),
+                                          int(hexcol[2:4], 16),
+                                          int(hexcol[4:6], 16))
+                shp.line.width = PPt(max((dr.get("width") or 0.75)*scale, 0.4))
+                if dr.get("dashes") and dr["dashes"] not in ("[] 0", "[]0"):
+                    shp.line.dash_style = MSO_LINE.DASH
+            else:
+                shp.line.fill.background()
+            try:
+                shp.shadow.inherit = False
+            except Exception:
+                pass
+            if shp.has_text_frame:
+                shp.text_frame.word_wrap = True
+        except Exception:
+            report["skipped_shapes"] = report.get("skipped_shapes", 0) + 1
+    return made
+
+def _dominant_color(page, rect):
+    """Dominant colour + coverage of a region: a flat panel behind text
+    is ~one colour, a real photo is not."""
+    try:
+        clip = pymupdf.Rect(rect) & page.rect
+        if clip.is_empty:
+            return None, 0.0
+        zoom = min(64/max(clip.width, 1), 64/max(clip.height, 1), 2.0)
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=clip)
+        from collections import Counter
+        counts = Counter()
+        step = max(1, pix.width//32)
+        for yy in range(0, pix.height, step):
+            for xx in range(0, pix.width, step):
+                px = pix.pixel(xx, yy)[:3]
+                counts[tuple(v//24*24 for v in px)] += 1
+        total = sum(counts.values()) or 1
+        (r, g, b), n = counts.most_common(1)[0]
+        return f"{r:02X}{g:02X}{b:02X}", n/total
+    except Exception:
+        return None, 0.0
+
+def _pptx_images(slide, src, page, tx, ty, scale, lines, exclude_rects,
+                 report, scanned_fallback=False):
+    """Only real photos/logos stay pictures. Full-page backgrounds and
+    flat panels behind text become slide background / native rectangles,
+    so no text ever sits inside (or on top of) a rendered image."""
+    from pptx.util import Emu as PEmu
+    from pptx.dml.color import RGBColor as PRGB
+    from pptx.enum.shapes import MSO_SHAPE
+    page_area = page.rect.width * page.rect.height
+    pics = panels = skipped = 0
+    seen = set()
+    for img in page.get_image_info(xrefs=True):
+        r = pymupdf.Rect(img["bbox"])
+        key = (img.get("xref"), round(r.x0), round(r.y0),
+               round(r.x1), round(r.y1))
+        if key in seen:
+            continue
+        seen.add(key)
+        if not img.get("xref"):
+            skipped += 1  # inline background layer, replaced natively
+            continue
+        if r.width < 12 or r.height < 12:
+            skipped += 1
+            continue
+        if any(r.intersects(tr) and (r & tr).get_area() > 0.6*r.get_area()
+               for tr in exclude_rects):
+            skipped += 1
+            continue
+        inside = [l for l in lines
+                  if r.x0-2 <= (l["bbox"][0]+l["bbox"][2])/2 <= r.x1+2
+                  and r.y0-2 <= (l["bbox"][1]+l["bbox"][3])/2 <= r.y1+2]
+        is_bg = r.get_area() > 0.5*page_area
+        if (is_bg or inside) and not scanned_fallback:
+            color, coverage = _dominant_color(page, r)
+            if is_bg or coverage > 0.62:
+                skipped += 1
+                if not is_bg and color:
+                    shp = slide.shapes.add_shape(
+                        MSO_SHAPE.RECTANGLE, PEmu(int(tx(r.x0)*EMU_PT)),
+                        PEmu(int(ty(r.y0)*EMU_PT)),
+                        PEmu(int(r.width*scale*EMU_PT)),
+                        PEmu(int(r.height*scale*EMU_PT)))
+                    shp.name = "لوحة"
+                    shp.fill.solid()
+                    shp.fill.fore_color.rgb = PRGB(int(color[0:2], 16),
+                                                   int(color[2:4], 16),
+                                                   int(color[4:6], 16))
+                    shp.line.fill.background()
+                    shp.shadow.inherit = False
+                    panels += 1
+                continue
+        try:
+            info = src.extract_image(img["xref"])
+            data = info["image"]
+            if info.get("smask"):
+                # raw extracted JPEG loses the transparency mask and
+                # shows a black box; recombine base + mask as PNG
+                base = pymupdf.Pixmap(src, img["xref"])
+                if base.n > 4:
+                    base = pymupdf.Pixmap(pymupdf.csRGB, base)
+                if base.alpha:
+                    base = pymupdf.Pixmap(base, 0)
+                mask = pymupdf.Pixmap(src, info["smask"])
+                data = pymupdf.Pixmap(base, mask).tobytes("png")
+            elif info.get("ext") not in ("png", "jpeg", "jpg", "gif", "bmp"):
+                pix = pymupdf.Pixmap(src, img["xref"])
+                if pix.n > 4:
+                    pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+                data = pix.tobytes("png")
+            pic = slide.shapes.add_picture(
+                io.BytesIO(data), PEmu(int(tx(r.x0)*EMU_PT)),
+                PEmu(int(ty(r.y0)*EMU_PT)),
+                width=PEmu(int(r.width*scale*EMU_PT)),
+                height=PEmu(int(r.height*scale*EMU_PT)))
+            pic.name = "صورة"
+            pics += 1
+        except Exception:
+            skipped += 1
+    report["skipped_images"] = report.get("skipped_images", 0) + skipped
+    return pics, panels
+
+
+def _pptx_cell_grid(page, spans):
+    """Table drawn as tiled filled cell rectangles (common in slides):
+    the shared grid detector misses it when a big panel contains the
+    cells. Detect the tiling directly; native table, not 12 boxes."""
+    page_area = page.rect.width * page.rect.height
+    rects = []
+    for dr in page.get_drawings():
+        r = dr["rect"]
+        if dr.get("fill") and r.width > 50 and r.height > 20 \
+                and r.get_area() < 0.12*page_area \
+                and any(it[0] == "re" for it in dr.get("items", [])):
+            rects.append((r, dr["fill"]))
+    if len(rects) < 6:
+        return None
+    xs = _cluster([v for r, _ in rects for v in (r.x0, r.x1)], tol=6.0)
+    ys = _cluster([v for r, _ in rects for v in (r.y0, r.y1)], tol=6.0)
+    if len(xs) < 3 or len(ys) < 3:
+        return None
+    def idx(vals, v):
+        return min(range(len(vals)), key=lambda i: abs(vals[i]-v))
+    nrows, ncols = len(ys)-1, len(xs)-1
+    if nrows*ncols > 400:
+        return None
+    shade, merges, matched = {}, [], set()
+    for r, f in rects:
+        c0, c1 = idx(xs, r.x0), idx(xs, r.x1)-1
+        r0, r1 = idx(ys, r.y0), idx(ys, r.y1)-1
+        if c1 < c0 or r1 < r0:
+            continue
+        if abs(xs[c0]-r.x0) > 7 or abs(xs[c1+1]-r.x1) > 7 \
+                or abs(ys[r0]-r.y0) > 7 or abs(ys[r1+1]-r.y1) > 7:
+            continue
+        shade[(r0, c0)] = _rgb_hex(f)
+        for rr in range(r0, r1+1):
+            for cc in range(c0, c1+1):
+                matched.add((rr, cc))
+        if (r1, c1) != (r0, c0) and (r0, c0, r1, c1) not in merges:
+            merges.append((r0, c0, r1, c1))
+    if len(matched) < 6 or len(matched) < 0.6*nrows*ncols:
+        return None
+    bbox = pymupdf.Rect(xs[0], ys[0], xs[-1], ys[-1])
+    if bbox.get_area() < 0.12*page_area:
+        return None
+    owner = {}
+    for r0, c0, r1, c1 in merges:
+        for rr in range(r0, r1+1):
+            for cc in range(c0, c1+1):
+                owner[(rr, cc)] = (r0, c0)
+    cells, vertical = {}, set()
+    # words, not spans: one span can carry two columns' text in a
+    # single string, words land in their own cell by position
+    for w in page.get_text("words"):
+        wx0, wy0, wx1, wy1, wtext = w[:5]
+        if not wtext.strip():
+            continue
+        cy = (wy0+wy1)/2
+        cc = max(range(ncols), key=lambda k: min(xs[k+1], wx1)
+                 - max(xs[k], wx0), default=None)
+        if cc is not None and min(xs[cc+1], wx1) - max(xs[cc], wx0) <= 0:
+            cc = None
+        rr = next((k for k in range(nrows) if ys[k]-2 <= cy <= ys[k+1]+2), None)
+        if cc is None or rr is None:
+            continue
+        # style from the span containing the word centre
+        cx = (wx0+wx1)/2
+        style = next((sp for sp, _d in spans
+                      if sp["bbox"][0]-2 <= cx <= sp["bbox"][2]+2
+                      and sp["bbox"][1]-2 <= cy <= sp["bbox"][3]+2), None)
+        key = owner.get((rr, cc), (rr, cc))
+        cells.setdefault(key, []).append(
+            (wy0, -wx0, fix_arabic(wtext),
+             bool(style and "Bold" in style["font"]),
+             style["size"] if style else 14,
+             _color_hex(style.get("color", 0)) if style else "000000"))
+    if len(cells) < 4:
+        return None
+    return {"bbox": bbox, "xs": xs, "ys": ys, "merges": merges,
+            "shade": shade, "cells": cells, "vertical": vertical}
+
 def _pptx_native_table(slide, g, tx, ty, scale, report):
     """Native editable PowerPoint table from the shared grid detection:
-    real cells, merges, shading, column widths and row heights."""
+    real cells, merges, shading, column widths and row heights. Cell
+    text is grouped paragraphs (one per visual line), not one blob."""
     from pptx.util import Emu as PEmu
     from pptx.dml.color import RGBColor as PRGB
     from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
@@ -914,8 +1612,8 @@ def _pptx_native_table(slide, g, tx, ty, scale, report):
         PEmu(int(tx(xs[0])*EMU_PT)), PEmu(int(ty(ys[0])*EMU_PT)),
         PEmu(int((xs[-1]-xs[0])*scale*EMU_PT)),
         PEmu(int(sum(row_h)*scale*EMU_PT)))
+    shape.name = "جدول"
     table = shape.table
-    # remove default banding style emphasis
     try:
         table.first_row = False; table.horz_banding = False
     except Exception:
@@ -942,8 +1640,6 @@ def _pptx_native_table(slide, g, tx, ty, scale, report):
             cell.margin_left = cell.margin_right = PEmu(int(3*EMU_PT))
             cell.margin_top = cell.margin_bottom = PEmu(int(1*EMU_PT))
             cell.vertical_anchor = MSO_ANCHOR.MIDDLE
-            # visible cell borders (default table style hides them in
-            # some renderers, so the grid looked borderless)
             tcPr = cell._tc.get_or_add_tcPr()
             for edge in ("a:lnL", "a:lnR", "a:lnT", "a:lnB"):
                 ln = OxmlElement(edge)
@@ -961,201 +1657,164 @@ def _pptx_native_table(slide, g, tx, ty, scale, report):
                 except Exception:
                     pass
             parts = sorted(g["cells"].get((ri, ci), []))
-            txt = " ".join(p[2] for p in parts).strip()
-            if not txt:
+            if not parts:
                 continue
-            report["texts"].append(txt)
+            # group cell fragments into visual lines (paragraphs)
+            cell_lines = []
+            for part in parts:
+                if cell_lines and abs(part[0]-cell_lines[-1][0][0]) < 4:
+                    cell_lines[-1].append(part)
+                else:
+                    cell_lines.append([part])
             span_w = xs[ci+1]-xs[ci]
             for r0, c0, r1, c1 in g["merges"]:
                 if (r0, c0) == (ri, ci):
                     span_w = xs[c1+1]-xs[c0]
-            size = _fit_font_size(txt, parts[0][4], span_w*scale, 0.9)
             tf = cell.text_frame; tf.word_wrap = True
-            p = tf.paragraphs[0]; p.alignment = PP_ALIGN.CENTER
-            _pptx_set_run(p.add_run(), txt, size*scale if scale < 1 else size,
-                          any(p_[3] for p_ in parts), False,
-                          parts[0][5] if len(parts[0]) > 5 else "000000",
-                          VERT_FONT if (ri, ci) in g["vertical"] else FONT)
-            pPr = p._p.get_or_add_pPr(); pPr.set('rtl', '1')
+            for li, lparts in enumerate(cell_lines):
+                txt = " ".join(p[2] for p in lparts).strip()
+                if not txt:
+                    continue
+                report["texts"].append(txt)
+                size = _fit_font_size(txt, lparts[0][4], span_w*scale, 0.92)
+                p = tf.paragraphs[0] if li == 0 else tf.add_paragraph()
+                p.alignment = PP_ALIGN.CENTER
+                _pptx_set_run(p.add_run(), txt,
+                              size*scale if scale < 1 else size,
+                              any(p_[3] for p_ in lparts), False,
+                              lparts[0][5] if len(lparts[0]) > 5 else "000000",
+                              VERT_FONT if (ri, ci) in g["vertical"] else FONT)
+                pPr = p._p.get_or_add_pPr(); pPr.set('rtl', '1')
     report["tables"] += 1
     return shape
 
 def convert_pptx(pdf_bytes, password="", pages="", mode="design"):
+    """Native grouped PowerPoint for BOTH modes: slide background +
+    native shapes + real photos only + native tables + one grouped
+    text frame per visual text block. No full-page picture, no text
+    inside a picture, no box-per-span/line (the old design mode did
+    exactly that and was rejected)."""
     from pptx import Presentation
     from pptx.util import Emu as PEmu
     from pptx.dml.color import RGBColor as PRGB
-    from pptx.enum.shapes import MSO_SHAPE
     src = _open(pdf_bytes, password); idx = _page_indexes(pages, len(src))
     prs = Presentation()
     W0, H0 = src[idx[0]].rect.width, src[idx[0]].rect.height
     prs.slide_width = PEmu(int(W0*EMU_PT)); prs.slide_height = PEmu(int(H0*EMU_PT))
     blank = prs.slide_layouts[6]
     report = {"pages": len(idx), "spans": 0, "texts": [], "ocr_pages": [],
-              "scanned_pages": [], "tables": 0, "images": 0, "format": "pptx",
-              "mode": mode}
+              "scanned_pages": [], "tables": 0, "images": 0, "pictures": 0,
+              "text_boxes": 0, "shapes": 0, "lines": 0, "grouped": True,
+              "skipped_images": 0, "skipped_shapes": 0,
+              "format": "pptx", "mode": mode, "per_slide": []}
     for i in idx:
         page = src[i]
         spans, is_ocr = _page_spans(page, report)
         report["spans"] += len(spans)
         slide = prs.slides.add_slide(blank)
-        # uniform fit for mixed page sizes (never stretch/distort)
         scale = min(W0/page.rect.width, H0/page.rect.height)
         ox = (W0 - page.rect.width*scale)/2
         oy = (H0 - page.rect.height*scale)/2
         tx = lambda x: ox + x*scale
         ty = lambda y: oy + y*scale
-        if mode != "editable":
-            slide.shapes.add_picture(
-                io.BytesIO(_text_free_png(page, spans)),
-                PEmu(int(ox*EMU_PT)), PEmu(int(oy*EMU_PT)),
-                width=PEmu(int(page.rect.width*scale*EMU_PT)),
-                height=PEmu(int(page.rect.height*scale*EMU_PT)))
-            for s, dirv in spans:
-                t = fix_arabic(s["text"]); report["texts"].append(t)
-                x0, y0, x1, y1 = s["bbox"]
-                bold = "Bold" in s["font"] or s.get("flags", 0) & 16
-                italic = "Italic" in s["font"] or s.get("flags", 0) & 2
-                color = _color_hex(s.get("color", 0))
-                if abs(dirv[1]) > 0.5:
-                    # vertical side title in its filled column, like Word
-                    cx, colw = (x0+x1)/2, max(x1-x0, 30)
-                    for dr in page.get_drawings():
-                        r = dr["rect"]
-                        if dr.get("fill") and r.x0 <= cx <= r.x1 and \
-                                r.y0 <= (y0+y1)/2 <= r.y1 and 20 < r.width < 120 \
-                                and r.height > (y1-y0) and r.width > colw:
-                            cx, colw = (r.x0+r.x1)/2, r.width
-                    size = min(s["size"]*0.92, colw*0.55)*scale
-                    _pptx_textbox(slide, tx(cx)-(y1-y0)*scale/2,
-                                  ty((y0+y1)/2)-colw*scale/2,
-                                  (y1-y0+30)*scale, colw*scale, t, size,
-                                  bold, italic, color, rotation=270,
-                                  font=VERT_FONT)
-                else:
-                    w = max((x1-x0), _est_width(t, s["size"])*1.1+8)
-                    size = _fit_font_size(t, s["size"], w, 0.92)*scale
-                    _pptx_textbox(slide, tx((x0+x1)/2)-w*scale/2, ty(y0),
-                                  w*scale, (y1-y0+8)*scale, t, size,
-                                  bold, italic, color)
-        else:
-            # Editable: native shapes, images, tables and line text —
-            # the PowerPoint twin of Word editable mode.
-            bg = _sample_color(page, 6, 6)
-            if bg and bg.upper() != "FFFFFF":
-                try:
-                    fill = slide.background.fill
-                    fill.solid()
-                    fill.fore_color.rgb = PRGB(int(bg[0:2], 16),
-                                               int(bg[2:4], 16),
-                                               int(bg[4:6], 16))
-                except Exception:
-                    pass
-            grid = None if is_ocr else _any_grid(page, spans)
-            tables = []
-            if not grid and not is_ocr:
-                try:
-                    tables = page.find_tables().tables
-                except Exception:
-                    tables = []
-            exclude = []
-            if grid:
-                exclude.append(grid["bbox"])
-            exclude += [pymupdf.Rect(t.bbox) for t in tables]
-            # filled shapes (title boxes, bands) as native rectangles
-            for dr in page.get_drawings():
-                r = dr["rect"]
-                if not dr.get("fill") or r.width < 24 or r.height < 10:
-                    continue
-                if r.get_area() > 0.92*page.rect.width*page.rect.height:
-                    continue
-                if any(r.intersects(tr) and (r & tr).get_area() > 0.6*r.get_area()
-                       for tr in exclude):
-                    continue
-                try:
-                    shp = slide.shapes.add_shape(
-                        MSO_SHAPE.RECTANGLE, PEmu(int(tx(r.x0)*EMU_PT)),
-                        PEmu(int(ty(r.y0)*EMU_PT)),
-                        PEmu(int(r.width*scale*EMU_PT)),
-                        PEmu(int(r.height*scale*EMU_PT)))
-                    f = dr["fill"]
-                    shp.fill.solid()
-                    shp.fill.fore_color.rgb = PRGB(
-                        int(f[0]*255), int(f[1]*255), int(f[2]*255))
-                    shp.line.fill.background()
-                    shp.shadow.inherit = False
-                except Exception:
-                    pass
-            # real images in place
+        # slide background: covering filled shape, else dominant edge
+        # colour of a background image / page corner (never the image)
+        bg = None
+        for dr in page.get_drawings():
+            r = dr["rect"]
+            if dr.get("fill") and r.get_area() > 0.8*page.rect.width*page.rect.height:
+                bg = _rgb_hex(dr["fill"])
+        if not bg:
             for img in page.get_image_info(xrefs=True):
                 r = pymupdf.Rect(img["bbox"])
-                if r.width < 40 or r.height < 40 or not img.get("xref"):
-                    continue
                 if r.get_area() > 0.5*page.rect.width*page.rect.height:
+                    bg, _cov = _dominant_color(page, r)
+                    break
+        if not bg:
+            bg = _sample_color(page, 6, 6)
+        if bg and bg.upper() != "FFFFFF":
+            try:
+                fill = slide.background.fill
+                fill.solid()
+                fill.fore_color.rgb = PRGB(int(bg[0:2], 16),
+                                           int(bg[2:4], 16),
+                                           int(bg[4:6], 16))
+            except Exception:
+                pass
+        scanned_fallback = (not is_ocr
+                            and len(page.get_text().strip()) < 20)
+        grid = None if (is_ocr or scanned_fallback) else \
+            (_any_grid(page, spans) or _pptx_cell_grid(page, spans))
+        tables = []
+        if not grid and not is_ocr and not scanned_fallback:
+            try:
+                tables = page.find_tables().tables
+            except Exception:
+                tables = []
+        exclude = []
+        if grid:
+            exclude.append(grid["bbox"])
+        exclude += [pymupdf.Rect(t.bbox) for t in tables]
+        lines = [] if scanned_fallback else _pptx_lines(
+            page, exclude, ocr_spans=spans if is_ocr else None)
+        separators = []
+        for dr in page.get_drawings():
+            r = dr["rect"]
+            if r.height < 3 and r.width > 0.35*page.rect.width:
+                separators.append((r.x0, (r.y0+r.y1)/2, r.x1))
+        groups = _group_lines(lines, separators)
+        n_shapes = _pptx_native_shapes(slide, page, tx, ty, scale,
+                                       exclude, report, lines)
+        pics, panels = _pptx_images(slide, src, page, tx, ty, scale,
+                                    lines, exclude, report,
+                                    scanned_fallback=scanned_fallback)
+        n_tables_before = report["tables"]
+        if grid:
+            _pptx_native_table(slide, grid, tx, ty, scale, report)
+        for t in tables:
+            xs = sorted({round(c[0], 1) for row in t.rows for c in row.cells if c} |
+                        {round(c[2], 1) for row in t.rows for c in row.cells if c})
+            ys = sorted({round(c[1], 1) for row in t.rows for c in row.cells if c} |
+                        {round(c[3], 1) for row in t.rows for c in row.cells if c})
+            if len(xs) < 2 or len(ys) < 2:
+                continue
+            g = {"xs": xs, "ys": ys, "merges": [], "shade": {},
+                 "cells": {}, "vertical": set()}
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(2, 2))
+            for ri in range(len(ys)-1):
+                for ci in range(len(xs)-1):
+                    c = _cell_shade(page, xs[ci], ys[ri], xs[ci+1], ys[ri+1], pix)
+                    if c:
+                        g["shade"][(ri, ci)] = c
+            for s, dirv in spans:
+                cx = (s["bbox"][0]+s["bbox"][2])/2
+                cy = (s["bbox"][1]+s["bbox"][3])/2
+                ci = next((k for k in range(len(xs)-1)
+                           if xs[k]-2 <= cx <= xs[k+1]+2), None)
+                ri = next((k for k in range(len(ys)-1)
+                           if ys[k]-2 <= cy <= ys[k+1]+2), None)
+                if ci is None or ri is None:
                     continue
-                try:
-                    pix = pymupdf.Pixmap(src, img["xref"])
-                    if pix.n > 4:
-                        pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
-                    slide.shapes.add_picture(
-                        io.BytesIO(pix.tobytes("png")),
-                        PEmu(int(tx(r.x0)*EMU_PT)), PEmu(int(ty(r.y0)*EMU_PT)),
-                        width=PEmu(int(r.width*scale*EMU_PT)),
-                        height=PEmu(int(r.height*scale*EMU_PT)))
-                    report["images"] += 1
-                except Exception:
-                    pass
-            if grid:
-                _pptx_native_table(slide, grid, tx, ty, scale, report)
-            for t in tables:
-                # ruled table via shared grid shape
-                xs = sorted({round(c[0], 1) for row in t.rows for c in row.cells if c} |
-                            {round(c[2], 1) for row in t.rows for c in row.cells if c})
-                ys = sorted({round(c[1], 1) for row in t.rows for c in row.cells if c} |
-                            {round(c[3], 1) for row in t.rows for c in row.cells if c})
-                g = {"xs": xs, "ys": ys, "merges": [], "shade": {},
-                     "cells": {}, "vertical": set()}
-                pix = page.get_pixmap(matrix=pymupdf.Matrix(2, 2))
-                for ri in range(len(ys)-1):
-                    for ci in range(len(xs)-1):
-                        c = _cell_shade(page, xs[ci], ys[ri], xs[ci+1], ys[ri+1], pix)
-                        if c:
-                            g["shade"][(ri, ci)] = c
-                for s, dirv in spans:
-                    cx = (s["bbox"][0]+s["bbox"][2])/2
-                    cy = (s["bbox"][1]+s["bbox"][3])/2
-                    ci = next((k for k in range(len(xs)-1)
-                               if xs[k]-2 <= cx <= xs[k+1]+2), None)
-                    ri = next((k for k in range(len(ys)-1)
-                               if ys[k]-2 <= cy <= ys[k+1]+2), None)
-                    if ci is None or ri is None:
-                        continue
-                    g["cells"].setdefault((ri, ci), []).append(
-                        (s["bbox"][1], -s["bbox"][0], fix_arabic(s["text"]),
-                         "Bold" in s["font"], s["size"],
-                         _color_hex(s.get("color", 0))))
-                _pptx_native_table(slide, g, tx, ty, scale, report)
-            for line in _outside_lines(page, spans, exclude):
-                report["texts"].append(line["text"])
-                x0, y0, x1, y1 = line["bbox"]
-                if line["vertical"]:
-                    _pptx_textbox(slide, tx((x0+x1)/2)-(y1-y0)*scale/2,
-                                  ty((y0+y1)/2)-20*scale, (y1-y0+30)*scale,
-                                  40*scale, line["text"],
-                                  min(line["size"]*0.92, 30)*scale,
-                                  line["bold"], line["italic"], line["color"],
-                                  rotation=270, font=VERT_FONT)
-                else:
-                    w = max(x1-x0, _est_width(line["text"], line["size"])*1.1+8)
-                    size = _fit_font_size(line["text"], line["size"], w, 0.95)*scale
-                    _pptx_textbox(slide, tx((x0+x1)/2)-w*scale/2, ty(y0),
-                                  w*scale, (y1-y0+8)*scale, line["text"],
-                                  size, line["bold"], line["italic"],
-                                  line["color"])
-        # speaker notes: full repaired page text (searchable, accessible)
+                g["cells"].setdefault((ri, ci), []).append(
+                    (s["bbox"][1], -s["bbox"][0], fix_arabic(s["text"]),
+                     "Bold" in s["font"], s["size"],
+                     _color_hex(s.get("color", 0))))
+            _pptx_native_table(slide, g, tx, ty, scale, report)
+        for group in groups:
+            _pptx_group_box(slide, group, tx, ty, scale, report,
+                            page_w=page.rect.width)
+        report["text_boxes"] += len(groups)
+        report["lines"] += len(lines)
+        report["pictures"] += pics
+        report["images"] += pics
+        report["shapes"] += n_shapes + panels
+        report["per_slide"].append({
+            "slide": i+1, "text_boxes": len(groups), "lines": len(lines),
+            "pictures": pics, "shapes": n_shapes + panels,
+            "tables": report["tables"] - n_tables_before})
         try:
             notes = slide.notes_slide.notes_text_frame
-            notes.text = "\n".join(
-                l["text"] for l in _outside_lines(page, spans, []))
+            notes.text = "\n".join(l["text"] for l in lines)
         except Exception:
             pass
     out = io.BytesIO(); prs.save(out); return out.getvalue(), report

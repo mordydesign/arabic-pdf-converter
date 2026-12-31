@@ -84,7 +84,7 @@ def ads_txt():
 
 @app.get("/health")
 def health():
-    return {"ok": True, "ocr": bool(engine._tessdata()), "version": "2.0"}
+    return {"ok": True, "ocr": bool(engine._tessdata()), "version": "2.1"}
 
 
 # --- API for the static Cloudflare frontend (hybrid hosting) ---
