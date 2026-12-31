@@ -84,7 +84,7 @@ def ads_txt():
 
 @app.get("/health")
 def health():
-    return {"ok": True, "ocr": bool(engine._tessdata()), "version": "2.1"}
+    return {"ok": True, "ocr": bool(engine._tessdata()), "version": "2.2"}
 
 
 # --- API for the static Cloudflare frontend (hybrid hosting) ---
@@ -103,6 +103,9 @@ def cors(resp):
         resp.headers["Access-Control-Expose-Headers"] = "Content-Disposition"
     return resp
 
+
+import tools_api
+tools_api.register(app, STORE, public_base)
 
 @app.route("/api/convert", methods=["OPTIONS"])
 def api_convert_preflight():
