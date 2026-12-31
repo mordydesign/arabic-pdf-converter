@@ -1,0 +1,23 @@
+name: Verify conversion
+on:
+  push:
+    paths: ['.github/workflows/verify-convert.yml']
+  workflow_dispatch:
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Health and conversion test
+        run: |
+          set -e
+          API=https://web-production-543e95e0.up.railway.app
+          echo HEALTH; curl -sf $API/api/health; echo
+          pip install -q pymupdf
+          python3 -c "import fitz; d=fitz.open(); p=d.new_page(); p.insert_text((72,72),'Arabic converter test 123',fontsize=18); p.insert_text((72,110),'Second line for conversion verification',fontsize=12); d.save('test.pdf')"
+          echo CONVERT; curl -sf -F file=@test.pdf -F mode=editable $API/api/convert -o result.json; cat result.json; echo
+          python3 - <<'PY'
+          import json,urllib.request,zipfile,io
+          r=json.load(open('result.json')); assert r.get('download_url'), r; print('preview:',str(r.get('preview'))[:500]); print('report:',r.get('report'))
+          data=urllib.request.urlopen('https://web-production-543e95e0.up.railway.app'+r['download_url']).read(); print('docx bytes',len(data),data[:2]); assert data[:2]==b'PK'
+          z=zipfile.ZipFile(io.BytesIO(data)); print(z.namelist()); xml=z.read('word/document.xml').decode(); print('contains test text:', 'Arabic converter test' in xml or 'converter' in xml)
+          PY
