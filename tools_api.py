@@ -1610,6 +1610,283 @@ def edit_pdf(data, operations_json="[]", password="", image_files=None):
     return out,"edited.pdf",{"pages":doc.page_count,"edits":applied,"replaced":replaced,"size":len(out),"engine":"MuPDF/PyMuPDF"}
 
 
+# ------------------------------------------- stronger round 2 (2027-01-01)
+# Exact engines, all already in the free stack, no new dependency:
+#  * AcroForm fill/inspect : PyMuPDF Widget API (MuPDF)
+#  * visual compare        : PyMuPDF rendering + Pillow pixel diff
+#  * sign PDF              : Pillow shaped-Arabic stamp (_text_png) or
+#                            uploaded signature with white->transparent
+#  * remove background     : Pillow border flood-fill (light; solid /
+#                            near-solid backgrounds) + alpha feather.
+#                            rembg/onnx deliberately NOT used: model +
+#                            runtime too heavy for the 0.5GB free box.
+#  * image layers          : Pillow flood-fill subject + background +
+#                            dominant-colour layers, ZIP of movable PNGs
+import json as _json
+
+def form_fields(data, password=""):
+    """Inspect AcroForm fields -> JSON-able list for a dynamic UI."""
+    doc = _open(data, password)
+    fields, seen = [], set()
+    for pno, page in enumerate(doc):
+        for w in (page.widgets() or []):
+            name = w.field_name or ""
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            ftype = (w.field_type_string or "Text").lower()
+            kind = ("checkbox" if "check" in ftype else
+                    "choice" if ("combo" in ftype or "list" in ftype) else
+                    "radio" if "radio" in ftype else "text")
+            val = w.field_value
+            fields.append({
+                "name": name, "label": (w.field_label or name),
+                "type": kind, "page": pno + 1,
+                "value": "" if val is None else str(val),
+                "checked": str(val).lower() in ("yes", "true", "on", "1"),
+                "choices": [str(c) for c in (w.choice_values or [])],
+                "multiline": bool(getattr(w, "text_maxlen", 0) == 0 and
+                                  w.rect.height > 34),
+            })
+    return {"fields": fields, "pages": doc.page_count,
+            "note": (f"لقينا {len(fields)} حقل نموذج جاهز للتعبئة"
+                     if fields else
+                     "الملف ده مفيهوش حقول نموذج قابلة للتعبئة — "
+                     "استخدم محرر PDF لإضافة نص فوقه")}
+
+def fill_form(data, values_json="{}", flatten="0", password=""):
+    """Fill AcroForm fields (Arabic values shaped by MuPDF), optional
+    flatten so values become permanent page content."""
+    try:
+        values = _json.loads(values_json or "{}")
+        if not isinstance(values, dict):
+            raise ValueError
+    except Exception:
+        raise ToolError("قيم الحقول غير صحيحة")
+    doc = _open(data, password)
+    filled, total = 0, 0
+    for page in doc:
+        for w in (page.widgets() or []):
+            total += 1
+            if w.field_name not in values:
+                continue
+            v = values[w.field_name]
+            ftype = (w.field_type_string or "").lower()
+            try:
+                if "check" in ftype or "radio" in ftype:
+                    w.field_value = v in (True, "1", "true", "yes", "on")
+                else:
+                    w.field_value = str(v)
+                w.update()
+                filled += 1
+            except Exception:
+                pass
+    if not total:
+        raise ToolError("الملف مفيهوش حقول نموذج — استخدم محرر PDF "
+                        "لإضافة نص فوق الصفحة")
+    if str(flatten) in ("1", "true", "on"):
+        try:
+            doc.bake(annots=True, widgets=True)
+        except Exception:
+            pass
+    out = _save(doc)
+    return out, "filled.pdf", {"pages": doc.page_count, "size": len(out),
+        "note": f"اتعبّى {filled} حقل من {total}" +
+                (" واتثبتت القيم نهائيًا" if str(flatten) in ("1","true","on") else "")}
+
+def compare_visual(files, password=""):
+    """Pixel-diff two PDFs: output PDF = 2nd file pages with red
+    highlight over changed areas + per-page change % in the report."""
+    if len(files) != 2:
+        raise ToolError("المقارنة البصرية تحتاج ملفين بالضبط")
+    from PIL import Image, ImageChops
+    a = _open(files[0][1], password); b = _open(files[1][1], password)
+    n = min(a.page_count, b.page_count, 50)
+    if not n:
+        raise ToolError("لا توجد صفحات للمقارنة")
+    out_doc = pymupdf.open(); percents = []
+    zoom = 110 / 72.0
+    for i in range(n):
+        pa = a[i].get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
+        pb = b[i].get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
+        ia = Image.frombytes("RGB", (pa.width, pa.height), pa.samples)
+        ib = Image.frombytes("RGB", (pb.width, pb.height), pb.samples)
+        if ia.size != ib.size:
+            ia = ia.resize(ib.size)
+        diff = ImageChops.difference(ia, ib).convert("L").point(
+            lambda v: 255 if v > 28 else 0)
+        changed = sum(1 for v in diff.getdata() if v)
+        pct = round(100.0 * changed / max(1, diff.width * diff.height), 2)
+        percents.append(pct)
+        red = Image.new("RGB", ib.size, (255, 40, 40))
+        marked = Image.composite(red, ib, diff.point(lambda v: 170 if v else 0))
+        buf = io.BytesIO(); marked.save(buf, "PNG")
+        rect = b[i].rect
+        page = out_doc.new_page(width=rect.width, height=rect.height)
+        page.insert_image(rect, stream=buf.getvalue())
+    out = out_doc.tobytes(garbage=3, deflate=True)
+    changed_pages = [i + 1 for i, p in enumerate(percents) if p > 0.01]
+    return out, "visual-diff.pdf", {"pages": n, "size": len(out),
+        "note": ("صفحات فيها تغيير بصري: " +
+                 ("، ".join(map(str, changed_pages)) or "لا شيء — الملفان متطابقان بصريًا") +
+                 " — الأحمر مكان التغيير")}
+
+def sign_pdf(data, signer="", position="bottom-left", page_spec="last",
+             password="", image_bytes=None):
+    """Stamp a typed Arabic/Latin signature or an uploaded signature
+    image (white background made transparent) onto chosen page(s)."""
+    doc = _open(data, password)
+    if image_bytes:
+        from PIL import Image
+        try:
+            im = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
+        except Exception:
+            raise ToolError("صورة التوقيع غير صحيحة")
+        px = im.load()
+        for y in range(im.height):
+            for x in range(im.width):
+                r, g, b, _a = px[x, y]
+                if r > 235 and g > 235 and b > 235:
+                    px[x, y] = (r, g, b, 0)
+        buf = io.BytesIO(); im.save(buf, "PNG"); stamp = buf.getvalue()
+        sw = 170.0; sh = sw * im.height / max(1, im.width)
+    elif (signer or "").strip():
+        stamp, sw, sh = _text_png(signer.strip(), 30,
+                                  (0.08, 0.15, 0.45), 0.95, scale=3)
+    else:
+        raise ToolError("اكتب اسمك للتوقيع أو ارفع صورة توقيعك")
+    if page_spec == "all":
+        targets = list(range(doc.page_count))
+    elif page_spec == "first":
+        targets = [0]
+    else:
+        targets = [doc.page_count - 1]
+    for i in targets:
+        page = doc[i]; r = page.rect
+        x = r.x0 + 36 if "left" in position else r.x1 - 36 - sw
+        y = r.y1 - 36 - sh if "bottom" in position else r.y0 + 36
+        page.insert_image(pymupdf.Rect(x, y, x + sw, y + sh),
+                          stream=stamp, keep_proportion=True, overlay=True)
+    out = _save(doc)
+    return out, "signed.pdf", {"pages": doc.page_count, "size": len(out),
+        "note": "اتحط التوقيع على " +
+                ("كل الصفحات" if page_spec == "all" else "الصفحة المختارة")}
+
+def _border_bg_mask(img, tolerance=32):
+    """Flood-fill background from the borders on a downscaled mask.
+    Returns (mask_image_L_fullsize, bg_rgb). Light Pillow-only engine:
+    excellent on solid/near-solid backgrounds, honest limits on busy
+    photos (rembg would need a heavy model the free box can't hold)."""
+    from PIL import Image, ImageFilter
+    small = img.copy()
+    small.thumbnail((480, 480))
+    w, h = small.size
+    px = small.load()
+    corners = [px[0, 0], px[w-1, 0], px[0, h-1], px[w-1, h-1],
+               px[w//2, 0], px[w//2, h-1], px[0, h//2], px[w-1, h//2]]
+    bg = tuple(sorted(c[i] for c in corners)[len(corners)//2]
+               for i in range(3))
+    tol2 = tolerance * tolerance * 3
+    seen = bytearray(w * h); stack = []
+    for x in range(w):
+        stack += [(x, 0), (x, h-1)]
+    for y in range(h):
+        stack += [(0, y), (w-1, y)]
+    while stack:
+        x, y = stack.pop()
+        idx = y * w + x
+        if seen[idx]:
+            continue
+        r, g, b = px[x, y][:3]
+        if (r-bg[0])**2 + (g-bg[1])**2 + (b-bg[2])**2 > tol2:
+            continue
+        seen[idx] = 1
+        if x: stack.append((x-1, y))
+        if x < w-1: stack.append((x+1, y))
+        if y: stack.append((x, y-1))
+        if y < h-1: stack.append((x, y+1))
+    mask = Image.frombytes("L", (w, h),
+                           bytes(0 if v else 255 for v in seen))
+    mask = mask.resize(img.size, Image.BILINEAR).filter(
+        ImageFilter.GaussianBlur(1.2))
+    return mask, bg
+
+def _load_image(name, data):
+    from PIL import Image, ImageOps
+    try:
+        img = ImageOps.exif_transpose(Image.open(io.BytesIO(data)))
+    except Exception:
+        raise ToolError(f"تعذرت قراءة الصورة: {name}")
+    img = img.convert("RGB")
+    if max(img.size) > 2400:
+        img.thumbnail((2400, 2400))
+    return img
+
+def remove_background(files, tolerance="32"):
+    if not files:
+        raise ToolError("اختر صورة واحدة على الأقل")
+    try:
+        tol = max(8, min(90, int(str(tolerance).translate(_AR_DIGITS))))
+    except Exception:
+        tol = 32
+    items = []
+    for name, data in files[:MAX_FILES]:
+        img = _load_image(name, data)
+        mask, _bg = _border_bg_mask(img, tol)
+        rgba = img.convert("RGBA"); rgba.putalpha(mask)
+        buf = io.BytesIO(); rgba.save(buf, "PNG", optimize=True)
+        items.append((f"{_stem(name, 'صورة')}-بدون-خلفية.png", buf.getvalue()))
+    note = ("اتشالت الخلفية — أقوى نتيجة مع خلفية سادة أو قريبة من السادة؛ "
+            "زوّد الحساسية لو فضل أثر")
+    if len(items) == 1:
+        return items[0][1], "no-background.png", {"size": len(items[0][1]),
+                                                  "note": note}
+    z = _zip(items)
+    return z, "no-background.zip", {"size": len(z), "note": note}
+
+def image_layers(files, tolerance="32"):
+    """Decompose an image into movable transparent PNG layers:
+    background, subject cutout, dominant-colour layers, original."""
+    if not files:
+        raise ToolError("اختر صورة واحدة")
+    try:
+        tol = max(8, min(90, int(str(tolerance).translate(_AR_DIGITS))))
+    except Exception:
+        tol = 32
+    name, data = files[0]
+    img = _load_image(name, data)
+    mask, bg = _border_bg_mask(img, tol)
+    from PIL import Image, ImageFilter
+    subject = img.convert("RGBA"); subject.putalpha(mask)
+    # Background layer: subject area filled with blurred surround colour
+    blurred = img.filter(ImageFilter.GaussianBlur(24))
+    background = Image.composite(blurred, img,
+                                 mask.point(lambda v: 255 if v > 40 else 0))
+    items = []
+    def add(fname, im):
+        buf = io.BytesIO(); im.save(buf, "PNG", optimize=True)
+        items.append((fname, buf.getvalue()))
+    add("01-الخلفية.png", background)
+    add("02-العنصر-الرئيسي.png", subject)
+    # Dominant colour layers (quantize, top colours as own layers)
+    q = img.quantize(colors=6, method=Image.MEDIANCUT)
+    palette = q.getpalette() or []
+    counts = sorted(q.getcolors() or [], reverse=True)
+    for rank, (_cnt, idx) in enumerate(counts[:5], 1):
+        layer_mask = q.point(lambda v, i=idx: 255 if v == i else 0).convert("L")
+        layer = img.convert("RGBA"); layer.putalpha(layer_mask)
+        add(f"0{2+rank}-طبقة-لون-{rank}.png", layer)
+    add("99-الصورة-الأصلية.png", img)
+    items.append(("اقرأني.txt",
+        ("طبقات الصورة — كل طبقة PNG شفافة بنفس المقاس، حرّكها فوق "
+         "بعضها في أي برنامج تصميم.\n01 الخلفية، 02 العنصر الرئيسي، "
+         "ثم طبقات الألوان الغالبة، و99 الأصلية للمقارنة.\n"
+         "أقوى نتيجة مع خلفية سادة أو قريبة من السادة.\n").encode()))
+    z = _zip(items)
+    return z, "image-layers.zip", {"size": len(z),
+        "note": f"اتفككت الصورة لـ{len(items)-1} طبقة PNG شفافة جاهزة للتحريك"}
+
+
 def register(app, store, public_base):
     """Attach /api/tools/<tool> to the existing app. `store` is app.py's
     STORE dict, `public_base` its https-forcing helper — so downloads use
@@ -1851,6 +2128,34 @@ def register(app, store, public_base):
                 data, suffix, report = ocr_image(files)
                 name = f"{_stem(files[0][0], 'صورة')}-{suffix}" if files \
                     else suffix
+
+            elif tool == "form-fields":
+                f, raw = one_pdf()
+                return {"ok": True, **form_fields(raw, pw)}
+            elif tool == "fill-form":
+                f, raw = one_pdf()
+                data, suffix, report = fill_form(
+                    raw, form.get("values", "{}"), form.get("flatten", "0"), pw)
+                name = f"{_stem(f.filename)}-{suffix}"
+            elif tool == "compare-visual":
+                files = many("pdfs", (".pdf",), check_ext=False)
+                data, suffix, report = compare_visual(files, pw)
+                name = f"{_stem(files[0][0])}-{suffix}" if files else suffix
+            elif tool == "sign-pdf":
+                f, raw = one_pdf()
+                simg = request.files.get("signature_image")
+                data, suffix, report = sign_pdf(
+                    raw, form.get("signer", ""),
+                    form.get("position", "bottom-left"),
+                    form.get("page_spec", "last"), pw,
+                    simg.read() if simg and simg.filename else None)
+                name = f"{_stem(f.filename)}-{suffix}"
+            elif tool in ("remove-bg", "image-layers"):
+                files = many("images", (".png", ".jpg", ".jpeg", ".webp",
+                                        ".bmp", ".gif"))
+                fn = remove_background if tool == "remove-bg" else image_layers
+                data, suffix, report = fn(files, form.get("tolerance", "32"))
+                name = f"{_stem(files[0][0], 'صورة')}-{suffix}" if files else suffix
             elif tool == "thumbnail":
                 f, raw = one_pdf()
                 return {"ok": True, **thumbnail_pdf(raw, pw)}
@@ -1872,4 +2177,6 @@ def register(app, store, public_base):
             "office-to-pdf", "video-to-mp3", "audio-convert",
             "video-convert", "image-convert", "edit-pdf", "thumbnail",
             "compare-pdf", "pdf-info", "sanitize-pdf", "resize-pages",
-            "grayscale-pdf", "flatten-pdf", "add-pages", "ocr-image"]}
+            "grayscale-pdf", "flatten-pdf", "add-pages", "ocr-image",
+            "form-fields", "fill-form", "compare-visual",
+            "sign-pdf", "remove-bg", "image-layers"]}
