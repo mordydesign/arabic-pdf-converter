@@ -137,18 +137,85 @@ def _ocr_spans(page):
                     out.append((s, l["dir"]))
     return out or None
 
+def _image_coverage(page):
+    area=page.rect.width*page.rect.height or 1
+    return max([pymupdf.Rect(i["bbox"]).get_area()/area for i in page.get_image_info(xrefs=True)] or [0])
+
+def _ocr_text_color(page,bbox):
+    """Glyph colour = cluster farthest from dominant background in OCR box."""
+    try:
+        from collections import Counter
+        r=pymupdf.Rect(bbox)&page.rect
+        pix=page.get_pixmap(matrix=pymupdf.Matrix(1,1),clip=r)
+        counts=Counter()
+        for y in range(0,pix.height,2):
+            for x in range(0,pix.width,2):
+                px=pix.pixel(x,y)[:3]; counts[tuple(v//32*32 for v in px)]+=1
+        if not counts: return 0
+        bg=counts.most_common(1)[0][0]
+        cand=[c for c,n in counts.items() if n>=max(3,sum(counts.values())*.01)]
+        best=max(cand,key=lambda c:sum((a-b)**2 for a,b in zip(c,bg)))
+        if sum((a-b)**2 for a,b in zip(best,bg))<2500: return 0
+        return (best[0]<<16)|(best[1]<<8)|best[2]
+    except Exception: return 0
+
 def _page_spans(page, report=None):
+    """Native spans + OCR for text baked into designed images.
+    Old rule OCR'd only <20 native chars, so a designed slide image with
+    a tiny native footer lost ALL baked text in PPTX/DOCX (or kept it
+    only as a picture). Large image + sparse native text now OCRs and
+    merges, deduped against native spans."""
     spans = _spans(page)
     chars = sum(len(s["text"].strip()) for s, _ in spans)
-    if chars < 20:  # scanned / image-only page
+    designed = _image_coverage(page) > 0.40 and chars < 400
+    if chars < 20 or designed:
         ocr = _ocr_spans(page)
         if ocr:
-            if report is not None:
-                report.setdefault("ocr_pages", []).append(page.number + 1)
-            return ocr, True
-        if report is not None:
+            native_rects=[pymupdf.Rect(s["bbox"]) for s,_ in spans]
+            added=[]
+            for s,dirv in ocr:
+                if s.get("font") != "GlyphLessFont":
+                    continue  # OCR copy of native text
+                r=pymupdf.Rect(s["bbox"]); cx,cy=(r.x0+r.x1)/2,(r.y0+r.y1)/2
+                if any(n.x0-3<=cx<=n.x1+3 and n.y0-3<=cy<=n.y1+3 for n in native_rects):
+                    continue
+                s=dict(s); s["color"]=_ocr_text_color(page,s["bbox"]); s["ocr"]=True
+                added.append((s,dirv))
+            if added or chars < 20:
+                if report is not None:
+                    report.setdefault("ocr_pages", []).append(page.number + 1)
+                    report["ocr_spans_added"]=report.get("ocr_spans_added",0)+len(added)
+                return spans+added, True
+        if chars < 20 and report is not None:
             report.setdefault("scanned_pages", []).append(page.number + 1)
     return spans, False
+
+def _text_free_clip(page, rect, spans, zoom=2.0):
+    """Render a region with native+OCR text removed: designed background
+    stays a picture, its words become native editable text above it —
+    never duplicated as baked text inside the picture."""
+    doc=pymupdf.open(); doc.insert_pdf(page.parent,from_page=page.number,to_page=page.number)
+    p=doc[0]
+    pix=page.get_pixmap(matrix=pymupdf.Matrix(1,1))
+    for s,_ in spans:
+        r=pymupdf.Rect(s["bbox"])
+        if r.intersects(rect):
+            # fill with local background, not white bars over dark design
+            pts=[(r.x0-3,(r.y0+r.y1)/2),(r.x1+3,(r.y0+r.y1)/2),((r.x0+r.x1)/2,r.y0-3),((r.x0+r.x1)/2,r.y1+3)]
+            cols=[]
+            for px,py in pts:
+                if 0<=px<pix.width and 0<=py<pix.height: cols.append(pix.pixel(int(px),int(py))[:3])
+            fill=tuple(sum(c[i] for c in cols)/len(cols)/255 for i in range(3)) if cols else (1,1,1)
+            p.add_redact_annot(r,fill=fill)
+    try:
+        p.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_PIXELS,
+            graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+            text=pymupdf.PDF_REDACT_TEXT_REMOVE)
+    except Exception:
+        p.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE,
+            graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+            text=pymupdf.PDF_REDACT_TEXT_REMOVE)
+    return p.get_pixmap(matrix=pymupdf.Matrix(zoom,zoom),clip=rect&p.rect).tobytes("png")
 
 def analyze(pdf_bytes, password="", pages=""):
     src = _open(pdf_bytes, password)
@@ -1300,7 +1367,7 @@ def convert_docx_native(pdf_bytes, password="", pages="", mode="design"):
                 disp.set(qn('w:val'), '1')
                 d.settings.element.append(disp)
         spans, is_ocr = _page_spans(page, report)
-        if is_ocr:
+        if is_ocr and len(page.get_text().strip()) < 20:
             lines = _pptx_lines(page, [], ocr_spans=spans)
             for group in _group_lines(lines):
                 for plines in _split_paragraphs(group, 12):
@@ -1329,6 +1396,11 @@ def convert_docx_native(pdf_bytes, password="", pages="", mode="design"):
                                    _rgb_hex(dr["color"]) if dr.get("color")
                                    else None))
         groups = _group_lines(lines, separators)
+        ocr_only=[(s,d) for s,d in spans if s.get("ocr")]
+        if ocr_only:
+            # baked-in-image words join native flow as editable paragraphs
+            groups += _group_lines(_pptx_lines(page, exclude, ocr_spans=ocr_only), separators)
+            lines = lines + _pptx_lines(page, exclude, ocr_spans=ocr_only)
         # body size = char-weighted median line size
         sizes = sorted((l["size"], len(l["text"])) for l in lines)
         body_size, acc = 12, 0
@@ -1348,17 +1420,17 @@ def convert_docx_native(pdf_bytes, password="", pages="", mode="design"):
                                    g["bbox"].x1, g["bbox"].y1), "grid": g})
         for img in page.get_image_info(xrefs=True):
             r = pymupdf.Rect(img["bbox"])
-            if r.width < 24 or r.height < 24 or not img.get("xref"):
+            if r.width < 24 or r.height < 24:
                 continue
-            if r.get_area() > 0.92*W*H:
-                continue  # true full-page background only
+            if r.get_area() > 0.92*W*H and not any(s.get("ocr") for s,_ in spans):
+                continue  # plain full-page background only; designed art kept text-free
             # photo/panel behind text is KEPT (was dropped >50% area,
             # losing designed pages); text remains native above in flow
             if any(r.intersects(tr) and
                    (r & tr).get_area() > 0.5*r.get_area() for tr in exclude):
                 continue
             items.append({"kind": "image", "bbox": (r.x0, r.y0, r.x1, r.y1),
-                          "xref": img["xref"], "rect": r})
+                          "xref": img.get("xref"), "rect": r, "spans": spans})
         rtl_doc = _is_arabic(" ".join(l["text"] for l in lines))
         for it in _order_items(items, W, margin, rtl_doc):
             if it["kind"] == "table":
@@ -1374,7 +1446,10 @@ def convert_docx_native(pdf_bytes, password="", pages="", mode="design"):
             if it["kind"] == "image":
                 r = it["rect"]
                 try:
-                    data = _image_bytes(src, it["xref"])
+                    inside=[s for s,_ in it.get("spans",()) if r.x0-2 <= (s["bbox"][0]+s["bbox"][2])/2 <= r.x1+2 and r.y0-2 <= (s["bbox"][1]+s["bbox"][3])/2 <= r.y1+2]
+                    clip_spans=list(it.get("spans",())) if any(s.get('ocr') for s,_ in it.get('spans',())) or not it.get('xref') else []
+                    data = (_text_free_clip(page,r,clip_spans,min(2.0,1800/max(r.width,1)))
+                            if clip_spans or not it.get("xref") else _image_bytes(src, it["xref"]))
                     p = d.add_paragraph()
                     p.paragraph_format.space_after = Pt(2)
                     left_in, right_in = r.x0-margin, W-margin-r.x1
@@ -2193,8 +2268,11 @@ def _pptx_group_box(slide, group, tx, ty, scale, report, page_w=10**9):
     if group["shape"] and group["shape"][2]-group["shape"][0] > gx1-gx0:
         bx0, bx1 = group["shape"][0], group["shape"][2]
     expand = 0.30*(gx1-gx0) + 18
-    bx0 = max(0.0, min(bx0, gx0-expand))
-    bx1 = min(page_w, max(bx1, gx1+expand))
+    # anchored edge stays put: LTR expands right only, RTL left only
+    if all(not l["rtl"] for l in lines): bx0 = max(0.0,gx0-12)
+    else: bx0 = max(0.0, min(bx0, gx0-expand))
+    if all(l["rtl"] for l in lines): bx1 = min(page_w,gx1+12)
+    else: bx1 = min(page_w, max(bx1, gx1+expand))
     max_line_w = max(l["bbox"][2]-l["bbox"][0] for l in lines)
     if bx1-bx0 < 1.35*max_line_w:  # room for a wider substituted font
         need = 1.35*max_line_w - (bx1-bx0)
@@ -2475,7 +2553,7 @@ def _dominant_color(page, rect):
         return None, 0.0
 
 def _pptx_images(slide, src, page, tx, ty, scale, lines, exclude_rects,
-                 report, scanned_fallback=False):
+                 report, scanned_fallback=False, spans=()):
     """Only real photos/logos stay pictures. Full-page backgrounds and
     flat panels behind text become slide background / native rectangles,
     so no text ever sits inside (or on top of) a rendered image."""
@@ -2495,7 +2573,7 @@ def _pptx_images(slide, src, page, tx, ty, scale, lines, exclude_rects,
         if not img.get("xref"):
             try:
                 zoom=min(2.0,1600/max(r.width,1))
-                data=page.get_pixmap(matrix=pymupdf.Matrix(zoom,zoom),clip=r& page.rect).tobytes("png")
+                data=_text_free_clip(page,r& page.rect,spans,zoom) if spans else page.get_pixmap(matrix=pymupdf.Matrix(zoom,zoom),clip=r& page.rect).tobytes("png")
                 pic=slide.shapes.add_picture(io.BytesIO(data),PEmu(int(tx(r.x0)*EMU_PT)),PEmu(int(ty(r.y0)*EMU_PT)),width=PEmu(int(r.width*scale*EMU_PT)),height=PEmu(int(r.height*scale*EMU_PT)))
                 pic.name="صورة"; pics+=1
             except Exception: skipped+=1
@@ -2513,7 +2591,8 @@ def _pptx_images(slide, src, page, tx, ty, scale, lines, exclude_rects,
         is_bg = r.get_area() > 0.5*page_area
         if (is_bg or inside) and not scanned_fallback:
             color, coverage = _dominant_color(page, r)
-            if coverage > 0.62:  # flat panel/bg only; photos stay pictures behind native text
+            has_ocr_text = any(s.get("ocr") for s,_ in spans)
+            if coverage > 0.62 and not has_ocr_text:  # flat panel/bg only; designed art stays text-free behind native text
                 skipped += 1
                 if not is_bg and color:
                     shp = slide.shapes.add_shape(
@@ -2531,7 +2610,11 @@ def _pptx_images(slide, src, page, tx, ty, scale, lines, exclude_rects,
                     panels += 1
                 continue
         try:
-            data=_image_bytes(src,img["xref"])
+            # Designed image carrying words: keep artwork, remove words
+            # from pixels; words are native text boxes above it.
+            ocr_inside=[(s,d) for s,d in spans if s.get("ocr") and r.x0-2 <= (s["bbox"][0]+s["bbox"][2])/2 <= r.x1+2 and r.y0-2 <= (s["bbox"][1]+s["bbox"][3])/2 <= r.y1+2]
+            data=(_text_free_clip(page,r,spans,min(2.0,1800/max(r.width,1)))
+                  if ocr_inside else _image_bytes(src,img["xref"]))
             pic = slide.shapes.add_picture(
                 io.BytesIO(data), PEmu(int(tx(r.x0)*EMU_PT)),
                 PEmu(int(ty(r.y0)*EMU_PT)),
@@ -2768,7 +2851,7 @@ def convert_pptx(pdf_bytes, password="", pages="", mode="design"):
                                            int(bg[4:6], 16))
             except Exception:
                 pass
-        scanned_fallback = (not is_ocr
+        scanned_fallback = (not spans
                             and len(page.get_text().strip()) < 20)
         grid = None if (is_ocr or scanned_fallback) else \
             (_any_grid(page, spans) or _pptx_cell_grid(page, spans))
@@ -2794,7 +2877,8 @@ def convert_pptx(pdf_bytes, password="", pages="", mode="design"):
                                        exclude, report, lines)
         pics, panels = _pptx_images(slide, src, page, tx, ty, scale,
                                     lines, exclude, report,
-                                    scanned_fallback=scanned_fallback)
+                                    scanned_fallback=scanned_fallback,
+                                    spans=spans)
         n_tables_before = report["tables"]
         if grid:
             _pptx_native_table(slide, grid, tx, ty, scale, report)

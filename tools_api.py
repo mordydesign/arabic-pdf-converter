@@ -1147,6 +1147,9 @@ def edit_pdf(data, operations_json="[]", password="", image_files=None):
     if len(ops)>500: raise ToolError("عدد التعديلات كبير جدًا")
     doc=_open(data,password); applied=0; replaced=0
     images=image_files or {}
+    page_ops=[o for o in ops if isinstance(o,dict) and o.get("type") in
+              ("rotate-page","delete-page","duplicate-page","add-page","crop-page")]
+    ops=[o for o in ops if o not in page_ops]
     for op in ops:
         if not isinstance(op,dict): continue
         kind=op.get("type"); pi=int(op.get("page",0))
@@ -1160,19 +1163,21 @@ def edit_pdf(data, operations_json="[]", password="", image_files=None):
         if kind=="replace":
             find=str(op.get("find","")).strip(); repl=str(op.get("text",""))
             if not find: continue
-            hits=page.search_for(find)
-            for r in hits:
-                page.add_redact_annot(r,fill=(1,1,1))
-            if hits:
-                page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
-                for r in hits:
-                    size=max(8,min(42,r.height*.92))
-                    png,tw,th=_text_png(repl or " ",size,color,1)
-                    scale=min(1,(r.width*1.35)/max(tw,1))
-                    page.insert_image(pymupdf.Rect(r.x0,r.y0,r.x0+tw*scale,r.y0+th*scale),stream=png,keep_proportion=True,overlay=True)
-                    try: page.insert_text((r.x0,r.y1),repl,fontsize=size,render_mode=3)
-                    except Exception: pass
-                    replaced+=1; applied+=1
+            for ppi in (range(doc.page_count) if op.get("all_pages") else [pi]):
+                pg=doc[ppi]; hits=pg.search_for(find)
+                for r in hits: pg.add_redact_annot(r,fill=(1,1,1))
+                if hits:
+                    pg.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_PIXELS,
+                        graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+                        text=pymupdf.PDF_REDACT_TEXT_REMOVE)
+                    for r in hits:
+                        size=max(8,min(42,r.height*.92))
+                        png,tw,th=_text_png(repl or " ",size,color,1)
+                        scale=min(1,(r.width*1.35)/max(tw,1))
+                        pg.insert_image(pymupdf.Rect(r.x0,r.y0,r.x0+tw*scale,r.y0+th*scale),stream=png,keep_proportion=True,overlay=True)
+                        try: pg.insert_text((r.x0,r.y1),repl,fontsize=size,render_mode=3)
+                        except Exception: pass
+                        replaced+=1; applied+=1
             continue
         if kind=="text":
             txt=str(op.get("text","")).strip()
@@ -1184,8 +1189,25 @@ def edit_pdf(data, operations_json="[]", password="", image_files=None):
             page.insert_image(pymupdf.Rect(x,y,x+tw*scale,y+th*scale),stream=png,keep_proportion=True,overlay=True)
             try: page.insert_text((x,y+th*scale),txt,fontsize=size,render_mode=3)
             except Exception: pass
-        elif kind=="highlight":
-            a=page.add_highlight_annot(rect); a.set_colors(stroke=color); a.set_opacity(opacity); a.update()
+        elif kind in ("highlight","underline","strikeout"):
+            fn={"highlight":page.add_highlight_annot,"underline":page.add_underline_annot,
+                "strikeout":page.add_strikeout_annot}[kind]
+            a=fn(rect); a.set_colors(stroke=color); a.set_opacity(opacity); a.update()
+        elif kind=="redact":
+            page.add_redact_annot(rect,fill=color)
+            page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_PIXELS,
+                graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED,
+                text=pymupdf.PDF_REDACT_TEXT_REMOVE)
+        elif kind=="note":
+            a=page.add_text_annot(pymupdf.Point(x,y),str(op.get("text","ملاحظة"))[:2000])
+            a.set_colors(stroke=color); a.set_opacity(opacity); a.update()
+        elif kind=="stamp":
+            txt=str(op.get("text","")).strip() or "تمت المراجعة"
+            png,tw,th=_text_png(txt,max(12,min(72,float(op.get("size",28)))),color,.9)
+            page.insert_image(rect,stream=png,keep_proportion=True,overlay=True,
+                              rotate=0)
+            try: page.insert_text((x,y+rect.height),txt,fontsize=12,render_mode=3)
+            except Exception: pass
         elif kind in ("rect","ellipse","whiteout"):
             shape=page.new_shape()
             fill=_hex_rgb(op.get("fill","#ffffff")) if kind=="whiteout" or op.get("fill") else None
@@ -1209,6 +1231,29 @@ def edit_pdf(data, operations_json="[]", password="", image_files=None):
             if not raw: continue
             page.insert_image(rect,stream=raw,keep_proportion=True,overlay=True,alpha=int(opacity*255))
         else: continue
+        applied+=1
+    for op in page_ops:
+        pi=int(op.get("page",0)); kind=op.get("type")
+        if kind=="add-page":
+            ref=doc[min(max(pi,0),doc.page_count-1)] if doc.page_count else None
+            doc.new_page(pno=min(pi+1,doc.page_count),
+                         width=ref.rect.width if ref else 595,
+                         height=ref.rect.height if ref else 842); applied+=1; continue
+        if pi<0 or pi>=doc.page_count: continue
+        if kind=="rotate-page":
+            doc[pi].set_rotation((doc[pi].rotation+int(op.get("angle",90)))%360)
+        elif kind=="delete-page":
+            if doc.page_count<=1: continue
+            doc.delete_page(pi)
+        elif kind=="duplicate-page":
+            doc.copy_page(pi,pi+1 if pi+1<doc.page_count else -1)
+        elif kind=="crop-page":
+            pg=doc[pi]; W,H=pg.rect.width,pg.rect.height
+            r=pymupdf.Rect(float(op.get("x",0))*W,float(op.get("y",0))*H,
+                           (float(op.get("x",0))+float(op.get("w",1)))*W,
+                           (float(op.get("y",0))+float(op.get("h",1)))*H)&pg.rect
+            if r.width<36 or r.height<36: continue
+            pg.set_cropbox(r)
         applied+=1
     if not applied: raise ToolError("لم يُطبق أي تعديل — راجع النص أو المواضع")
     out=_save(doc)
