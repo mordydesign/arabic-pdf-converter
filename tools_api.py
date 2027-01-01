@@ -397,6 +397,11 @@ def _text_png(text, size_pt, color=(0.45, 0.45, 0.45), opacity=0.35,
     Returns (png_bytes, width_pt, height_pt)."""
     from PIL import Image, ImageDraw, ImageFont, features
     font_path = _arabic_font_path()
+    if not re.search(r"[\u0600-\u06ff]", text):
+        for cand in ("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+                     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                     "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"):
+            if os.path.exists(cand): font_path=cand; break
     if not font_path:
         raise ToolError("خط عربي غير متاح على الخادم")
     px = max(12, int(size_pt * scale))
@@ -755,6 +760,11 @@ def ocr_searchable_pdf(data, password=""):
     if not tessdata:
         raise ToolError("OCR غير متاح على هذا الخادم حاليًا")
     font_path = _arabic_font_path()
+    if not re.search(r"[\u0600-\u06ff]", text):
+        for cand in ("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+                     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                     "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"):
+            if os.path.exists(cand): font_path=cand; break
     if not font_path:
         raise ToolError("خط عربي غير متاح على الخادم")
     doc = _open(data, password)
@@ -1118,6 +1128,93 @@ _MIME = {"pdf": "application/pdf", "zip": "application/zip",
          "png": "image/png", "jpg": "image/jpeg"}
 
 
+# ------------------------------------------------------------- PDF editor
+def _hex_rgb(v, default=(0,0,0)):
+    try:
+        v=str(v).lstrip('#'); return tuple(int(v[i:i+2],16)/255 for i in (0,2,4))
+    except Exception: return default
+
+def edit_pdf(data, operations_json="[]", password="", image_files=None):
+    """Strong visual PDF editor backend (PyMuPDF/MuPDF engine).
+    Ops use normalized page coordinates (0..1), so phone/laptop agree:
+    text, replace (search+redact+rewrite), highlight, rect, ellipse,
+    line, ink, image, whiteout. Arabic text is shaped to transparent
+    PNG (raqm/reshaper) so لا and connections never break."""
+    import json, base64
+    try: ops=json.loads(operations_json or "[]")
+    except Exception: raise ToolError("بيانات التعديل غير صحيحة")
+    if not isinstance(ops,list) or not ops: raise ToolError("أضف تعديلًا واحدًا على الأقل")
+    if len(ops)>500: raise ToolError("عدد التعديلات كبير جدًا")
+    doc=_open(data,password); applied=0; replaced=0
+    images=image_files or {}
+    for op in ops:
+        if not isinstance(op,dict): continue
+        kind=op.get("type"); pi=int(op.get("page",0))
+        if pi<0 or pi>=doc.page_count: continue
+        page=doc[pi]; W,H=page.rect.width,page.rect.height
+        def X(v): return max(0,min(W,float(v)*W))
+        def Y(v): return max(0,min(H,float(v)*H))
+        x,y=X(op.get("x",0)),Y(op.get("y",0)); w=max(1,float(op.get("w",.2))*W); h=max(1,float(op.get("h",.05))*H)
+        rect=pymupdf.Rect(x,y,min(W,x+w),min(H,y+h))
+        color=_hex_rgb(op.get("color","#111111")); opacity=max(.05,min(1,float(op.get("opacity",1))))
+        if kind=="replace":
+            find=str(op.get("find","")).strip(); repl=str(op.get("text",""))
+            if not find: continue
+            hits=page.search_for(find)
+            for r in hits:
+                page.add_redact_annot(r,fill=(1,1,1))
+            if hits:
+                page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
+                for r in hits:
+                    size=max(8,min(42,r.height*.92))
+                    png,tw,th=_text_png(repl or " ",size,color,1)
+                    scale=min(1,(r.width*1.35)/max(tw,1))
+                    page.insert_image(pymupdf.Rect(r.x0,r.y0,r.x0+tw*scale,r.y0+th*scale),stream=png,keep_proportion=True,overlay=True)
+                    try: page.insert_text((r.x0,r.y1),repl,fontsize=size,render_mode=3)
+                    except Exception: pass
+                    replaced+=1; applied+=1
+            continue
+        if kind=="text":
+            txt=str(op.get("text","")).strip()
+            if not txt: continue
+            size=max(8,min(96,float(op.get("size",18))))
+            # wrap manually by words to box width (approx, Arabic-safe)
+            png,tw,th=_text_png(txt,size,color,opacity)
+            scale=min(1,w/max(tw,1),h/max(th,1)) if op.get("fit") else min(1,w/max(tw,1))
+            page.insert_image(pymupdf.Rect(x,y,x+tw*scale,y+th*scale),stream=png,keep_proportion=True,overlay=True)
+            try: page.insert_text((x,y+th*scale),txt,fontsize=size,render_mode=3)
+            except Exception: pass
+        elif kind=="highlight":
+            a=page.add_highlight_annot(rect); a.set_colors(stroke=color); a.set_opacity(opacity); a.update()
+        elif kind in ("rect","ellipse","whiteout"):
+            shape=page.new_shape()
+            fill=_hex_rgb(op.get("fill","#ffffff")) if kind=="whiteout" or op.get("fill") else None
+            if kind=="ellipse": shape.draw_oval(rect)
+            else: shape.draw_rect(rect)
+            shape.finish(color=color if kind!="whiteout" else fill,fill=fill,width=max(.5,float(op.get("width",2))),fill_opacity=opacity,stroke_opacity=opacity)
+            shape.commit(overlay=True)
+        elif kind=="line":
+            shape=page.new_shape(); shape.draw_line(pymupdf.Point(x,y),pymupdf.Point(X(op.get("x2",op.get("x",0))),Y(op.get("y2",op.get("y",0)))))
+            shape.finish(color=color,width=max(.5,float(op.get("width",2))),stroke_opacity=opacity); shape.commit(overlay=True)
+        elif kind=="ink":
+            pts=[(X(a),Y(b)) for a,b in op.get("points",[]) if isinstance(a,(int,float))]
+            if len(pts)<2: continue
+            shape=page.new_shape(); shape.draw_polyline([pymupdf.Point(*q) for q in pts])
+            shape.finish(color=color,width=max(.5,float(op.get("width",2.5))),stroke_opacity=opacity,closePath=False); shape.commit(overlay=True)
+        elif kind=="image":
+            raw=images.get(str(op.get("image_id","")))
+            if not raw and op.get("data_url"):
+                try: raw=base64.b64decode(str(op["data_url"]).split(",",1)[-1])
+                except Exception: raw=None
+            if not raw: continue
+            page.insert_image(rect,stream=raw,keep_proportion=True,overlay=True,alpha=int(opacity*255))
+        else: continue
+        applied+=1
+    if not applied: raise ToolError("لم يُطبق أي تعديل — راجع النص أو المواضع")
+    out=_save(doc)
+    return out,"edited.pdf",{"pages":doc.page_count,"edits":applied,"replaced":replaced,"size":len(out),"engine":"MuPDF/PyMuPDF"}
+
+
 def register(app, store, public_base):
     """Attach /api/tools/<tool> to the existing app. `store` is app.py's
     STORE dict, `public_base` its https-forcing helper — so downloads use
@@ -1313,6 +1410,11 @@ def register(app, store, public_base):
                     form.get("quality", "88"), form.get("width", "original"))
                 name = f"{_stem(files[0][0], 'صورة')}-{suffix}" if files \
                     else "image.jpg"
+            elif tool == "edit-pdf":
+                f, raw = one_pdf()
+                imgs={k:v.read() for k,v in request.files.items() if k.startswith("edit_image_") and v.filename}
+                data, suffix, report = edit_pdf(raw, form.get("operations","[]"), pw, imgs)
+                name = f"{_stem(f.filename)}-{suffix}"
             elif tool == "thumbnail":
                 f, raw = one_pdf()
                 return {"ok": True, **thumbnail_pdf(raw, pw)}
@@ -1332,4 +1434,4 @@ def register(app, store, public_base):
             "protect", "unlock", "extract-text", "extract-images",
             "organize", "repair", "ocr-searchable", "crop", "redact",
             "office-to-pdf", "video-to-mp3", "audio-convert",
-            "video-convert", "image-convert", "thumbnail"]}
+            "video-convert", "image-convert", "edit-pdf", "thumbnail"]}

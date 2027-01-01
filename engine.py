@@ -1203,6 +1203,54 @@ def _style_headings(d):
         for a in ('w:ascii', 'w:hAnsi', 'w:cs', 'w:eastAsia'):
             rf.set(qn(a), FONT)
 
+def _image_bytes(src, xref):
+    """Original embedded image with transparency mask recombined.
+    Huge images are capped at 2400px (print-sharp, phone/memory safe)
+    instead of being dropped or bloating the output."""
+    info=src.extract_image(xref)
+    if info.get("smask"):
+        base=pymupdf.Pixmap(src,xref)
+        if base.n>4: base=pymupdf.Pixmap(pymupdf.csRGB,base)
+        if base.alpha: base=pymupdf.Pixmap(base,0)
+        data=pymupdf.Pixmap(base,pymupdf.Pixmap(src,info["smask"])).tobytes("png")
+    elif info.get("ext") in ("png","jpeg","jpg","gif","bmp"):
+        data=info["image"]
+    else:
+        pix=pymupdf.Pixmap(src,xref)
+        if pix.n>4: pix=pymupdf.Pixmap(pymupdf.csRGB,pix)
+        data=pix.tobytes("png")
+    try:
+        from PIL import Image
+        im=Image.open(io.BytesIO(data))
+        if max(im.size)>2400:
+            im.thumbnail((2400,2400),Image.LANCZOS)
+            buf=io.BytesIO(); im.save(buf,"PNG" if im.mode in ("RGBA","LA","P") else "JPEG",quality=90)
+            data=buf.getvalue()
+    except Exception: pass
+    return data
+
+def _pdfplumber_tables(pdf_bytes, page_index):
+    """Second-opinion table engine (pdfplumber/pdfminer geometry) for
+    borderless tables MuPDF misses. Optional dependency, fail-soft."""
+    try:
+        import pdfplumber
+        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+            page=pdf.pages[page_index]
+            out=[]
+            for settings in ({"vertical_strategy":"lines","horizontal_strategy":"lines"},
+                             {"vertical_strategy":"text","horizontal_strategy":"text","snap_tolerance":4}):
+                for t in page.extract_tables(settings) or []:
+                    rows=[[fix_arabic((c or "").strip()) for c in r] for r in t]
+                    rows=[r for r in rows if any(r)]
+                    if len(rows)>=2 and max(len(r) for r in rows)>=2:
+                        key=(len(rows),max(len(r) for r in rows),rows[0][0] if rows[0] else "")
+                        if key not in [x[0] for x in out]: out.append((key,rows))
+                if out: break
+            return [r for _k,r in out]
+    except Exception:
+        return []
+
+
 def convert_docx_native(pdf_bytes, password="", pages="", mode="design"):
     _DRAWINGS_CACHE.clear()
     src = _open(pdf_bytes, password)
@@ -1302,12 +1350,10 @@ def convert_docx_native(pdf_bytes, password="", pages="", mode="design"):
             r = pymupdf.Rect(img["bbox"])
             if r.width < 24 or r.height < 24 or not img.get("xref"):
                 continue
-            if r.get_area() > 0.5*W*H:
-                continue  # page background, sampled as tint in design mode
-            if any(r.contains(pymupdf.Point((l["bbox"][0]+l["bbox"][2])/2,
-                                            (l["bbox"][1]+l["bbox"][3])/2))
-                   for l in lines):
-                continue  # decorative panel behind text: shading kept
+            if r.get_area() > 0.92*W*H:
+                continue  # true full-page background only
+            # photo/panel behind text is KEPT (was dropped >50% area,
+            # losing designed pages); text remains native above in flow
             if any(r.intersects(tr) and
                    (r & tr).get_area() > 0.5*r.get_area() for tr in exclude):
                 continue
@@ -1328,19 +1374,15 @@ def convert_docx_native(pdf_bytes, password="", pages="", mode="design"):
             if it["kind"] == "image":
                 r = it["rect"]
                 try:
-                    pix = pymupdf.Pixmap(src, it["xref"])
-                    if pix.n > 4:
-                        pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
-                    if pix.alpha:
-                        pix = pymupdf.Pixmap(pix, 0)
+                    data = _image_bytes(src, it["xref"])
                     p = d.add_paragraph()
                     p.paragraph_format.space_after = Pt(2)
                     left_in, right_in = r.x0-margin, W-margin-r.x1
                     p.alignment = WD_ALIGN_PARAGRAPH.CENTER if \
                         abs(left_in-right_in) < 40 else WD_ALIGN_PARAGRAPH.LEFT
-                    p.add_run().add_picture(
-                        io.BytesIO(pix.tobytes("png")),
-                        width=Emu(int(min(r.width, W-2*margin)*EMU_PT)))
+                    iw=min(r.width,W-2*margin,(H-2*margin)*r.width/max(r.height,1))
+                    p.paragraph_format.left_indent=Emu(int(max(0,min(r.x0-margin,W-2*margin-iw))*EMU_PT))
+                    p.add_run().add_picture(io.BytesIO(data),width=Emu(int(iw*EMU_PT)))
                     report["images"] += 1
                     report["paragraphs"] += 1
                 except Exception:
@@ -2451,7 +2493,12 @@ def _pptx_images(slide, src, page, tx, ty, scale, lines, exclude_rects,
             continue
         seen.add(key)
         if not img.get("xref"):
-            skipped += 1  # inline background layer, replaced natively
+            try:
+                zoom=min(2.0,1600/max(r.width,1))
+                data=page.get_pixmap(matrix=pymupdf.Matrix(zoom,zoom),clip=r& page.rect).tobytes("png")
+                pic=slide.shapes.add_picture(io.BytesIO(data),PEmu(int(tx(r.x0)*EMU_PT)),PEmu(int(ty(r.y0)*EMU_PT)),width=PEmu(int(r.width*scale*EMU_PT)),height=PEmu(int(r.height*scale*EMU_PT)))
+                pic.name="صورة"; pics+=1
+            except Exception: skipped+=1
             continue
         if r.width < 12 or r.height < 12:
             skipped += 1
@@ -2466,7 +2513,7 @@ def _pptx_images(slide, src, page, tx, ty, scale, lines, exclude_rects,
         is_bg = r.get_area() > 0.5*page_area
         if (is_bg or inside) and not scanned_fallback:
             color, coverage = _dominant_color(page, r)
-            if is_bg or coverage > 0.62:
+            if coverage > 0.62:  # flat panel/bg only; photos stay pictures behind native text
                 skipped += 1
                 if not is_bg and color:
                     shp = slide.shapes.add_shape(
@@ -2484,23 +2531,7 @@ def _pptx_images(slide, src, page, tx, ty, scale, lines, exclude_rects,
                     panels += 1
                 continue
         try:
-            info = src.extract_image(img["xref"])
-            data = info["image"]
-            if info.get("smask"):
-                # raw extracted JPEG loses the transparency mask and
-                # shows a black box; recombine base + mask as PNG
-                base = pymupdf.Pixmap(src, img["xref"])
-                if base.n > 4:
-                    base = pymupdf.Pixmap(pymupdf.csRGB, base)
-                if base.alpha:
-                    base = pymupdf.Pixmap(base, 0)
-                mask = pymupdf.Pixmap(src, info["smask"])
-                data = pymupdf.Pixmap(base, mask).tobytes("png")
-            elif info.get("ext") not in ("png", "jpeg", "jpg", "gif", "bmp"):
-                pix = pymupdf.Pixmap(src, img["xref"])
-                if pix.n > 4:
-                    pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
-                data = pix.tobytes("png")
+            data=_image_bytes(src,img["xref"])
             pic = slide.shapes.add_picture(
                 io.BytesIO(data), PEmu(int(tx(r.x0)*EMU_PT)),
                 PEmu(int(ty(r.y0)*EMU_PT)),
@@ -2825,13 +2856,20 @@ def _typed_value(t):
         return t, None
     norm = s.translate(_AR_DIGITS).replace("٫", ".").replace("٬", ",")
     core = norm.replace(",", "").replace("٪", "%").replace(" ", "")
+    if re.fullmatch(r"0\d+", core): return t, "@"  # codes/phones keep leading zero
+    neg=False
+    if re.fullmatch(r"\([\d.]+\)", core): core,neg=core[1:-1],True
+    cur=re.fullmatch(r"([\$€£]|ج\.م|ر\.س|د\.إ)?(-?[\d.]+)([\$€£]|ج\.م|ر\.س|د\.إ)?", core)
+    if cur and (cur.group(1) or cur.group(3)):
+        try: return (-float(cur.group(2)) if neg else float(cur.group(2))), '#,##0.00'
+        except Exception: pass
     try:
         if core.endswith("%"):
             return float(core[:-1])/100, '0.00%'
         if re.fullmatch(r"-?\d+", core):
-            return int(core), '#,##0'
+            return (-int(core) if neg else int(core)), '#,##0'
         if re.fullmatch(r"-?\d+\.\d+", core):
-            return float(core), '#,##0.00'
+            return (-float(core) if neg else float(core)), '#,##0.00'
     except Exception:
         pass
     m = re.fullmatch(r"(\d{1,2})[/-](\d{1,2})[/-](\d{4})", norm)
@@ -3012,6 +3050,28 @@ def convert_xlsx(pdf_bytes, password="", pages="", mode="editable"):
                                       f"{get_column_letter(t.col_count)}{last}")
                 ws.print_title_rows = f"{row}:{row}"
                 row = last + 2
+        elif _pdfplumber_tables(pdf_bytes, i):
+            for rows in _pdfplumber_tables(pdf_bytes, i):
+                report["tables"]+=1; ncols=max(len(r) for r in rows)
+                # Arabic RTL: reverse visual columns to logical order
+                if any(_is_arabic(" ".join(r)) for r in rows): rows=[list(reversed(r+[""]*(ncols-len(r)))) for r in rows]
+                for ci in range(ncols):
+                    ws.column_dimensions[get_column_letter(ci+1)].width=max(12,min(42,max(len(str(r[ci])) if ci<len(r) else 0 for r in rows)*1.15+4))
+                start=row
+                for ri,r in enumerate(rows):
+                    ws.row_dimensions[row].height=max(20,min(90,18+14*max((len(str(c))//28) for c in r)))
+                    for ci,txt in enumerate(r):
+                        cell=ws.cell(row=row,column=ci+1); cell.value,fmt=_typed_value(txt)
+                        if fmt: cell.number_format=fmt
+                        cell.font=Font(name=FONT,size=12,bold=(ri==0)); cell.border=thin
+                        cell.alignment=Alignment(horizontal="center",vertical="center",wrap_text=True)
+                        if ri==0: cell.fill=PatternFill("solid",fgColor="D9EAD3")
+                        if txt: report["texts"].append(txt); report["cells"]+=1
+                    row+=1
+                ws.freeze_panes=ws.cell(row=start+1,column=1).coordinate
+                ws.auto_filter.ref=f"A{start}:{get_column_letter(ncols)}{row-1}"
+                row+=1
+            row=write_outside(outside,row)
         else:
             # no table: full reading-order lines, styled, one wide column
             ws.column_dimensions["A"].width = 110
@@ -3026,14 +3086,11 @@ def convert_xlsx(pdf_bytes, password="", pages="", mode="editable"):
             r = pymupdf.Rect(img["bbox"])
             if r.width < 40 or r.height < 40 or not img.get("xref"):
                 continue
-            if r.get_area() > 0.5*page.rect.width*page.rect.height:
+            if r.get_area() > 0.92*page.rect.width*page.rect.height:
                 continue
             try:
-                pix = pymupdf.Pixmap(src, img["xref"])
-                if pix.n > 4:
-                    pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
-                xl = XLImage(io.BytesIO(pix.tobytes("png")))
-                xl.width = int(min(r.width, 420)); xl.height = int(
+                xl = XLImage(io.BytesIO(_image_bytes(src,img["xref"])))
+                xl.width = int(min(r.width, 640)); xl.height = int(
                     xl.width * r.height / max(r.width, 1))
                 col = 1
                 if grid:
