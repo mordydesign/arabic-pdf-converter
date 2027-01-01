@@ -27,6 +27,15 @@ import pymupdf  # PyMuPDF >= 1.24 (already a server dependency)
 
 MAX_PAGES = 500          # honest guard for the 0.5 GB free Railway box
 MAX_FILES = 50           # merge / images-to-pdf batch cap
+# Stability on the 0.5GB free box: heavy tools (OCR/LibreOffice/ffmpeg/
+# rendering) run at most 2 at once; extra requests queue briefly instead
+# of OOM-killing the single worker and dropping every tool for everyone.
+import threading as _threading
+_HEAVY = _threading.BoundedSemaphore(2)
+_HEAVY_TOOLS = {"ocr-searchable", "ocr-image", "office-to-pdf",
+                "video-to-mp3", "audio-convert", "video-convert",
+                "pdf-to-images", "compare-visual", "grayscale-pdf",
+                "extract-text", "repair", "compress", "merge"}
 
 
 class ToolError(Exception):
@@ -1895,9 +1904,15 @@ def register(app, store, public_base):
 
     def finish(data, out_name, report):
         token = secrets.token_urlsafe(18)
-        store[token] = (data, out_name, time.time() + 1800)
-        for k in [k for k, v in store.items() if v[2] < time.time()]:
+        now = time.time()
+        for k in [k for k, v in store.items() if v[2] < now]:
             store.pop(k, None)
+        store[token] = (data, out_name, now + 1800)
+        while len(store) > 40 or sum(len(v[0]) for v in store.values()) > 120*1024*1024:
+            oldest = min(store, key=lambda k: store[k][2])
+            if oldest == token:
+                break
+            store.pop(oldest, None)
         return {"ok": True, "token": token,
                 "download_url": f"{public_base()}/download/{token}",
                 "filename": out_name, "report": report}
@@ -1927,6 +1942,16 @@ def register(app, store, public_base):
 
     @app.post("/api/tools/<tool>")
     def tools_dispatch(tool):
+        if tool in _HEAVY_TOOLS:
+            if not _HEAVY.acquire(timeout=90):
+                return {"ok": False, "error": "المحرك مشغول بعمليات ثقيلة الآن — حاول بعد دقيقة"}, 503
+            try:
+                return _dispatch_inner(tool)
+            finally:
+                _HEAVY.release()
+        return _dispatch_inner(tool)
+
+    def _dispatch_inner(tool):
         form = request.form
         pw = form.get("password", "")
         try:
