@@ -1357,8 +1357,8 @@ def convert_docx_native(pdf_bytes, password="", pages="", mode="design"):
         sec.top_margin = sec.bottom_margin = Emu(int(margin*EMU_PT))
         _apply_page_frame(sec, frame, margin)
         if n == 0 and mode == "design":
-            pix = page.get_pixmap(matrix=pymupdf.Matrix(1, 1))
-            r_, g_, b_ = [int(v + (255-v)*0.65) for v in pix.pixel(6, 6)[:3]]
+            _bgc = _page_bg_color(page)
+            r_, g_, b_ = [int(int(_bgc[i:i+2],16) + (255-int(_bgc[i:i+2],16))*0.65) for i in (0,2,4)]
             if (r_, g_, b_) != (255, 255, 255):
                 bg = OxmlElement('w:background')
                 bg.set(qn('w:color'), f"{r_:02X}{g_:02X}{b_:02X}")
@@ -1738,6 +1738,24 @@ def _sample_color(page, x, y, pix=None):
         return f"{r:02X}{g:02X}{b:02X}"
     return None
 
+def _page_bg_color(page):
+    """Page background by majority vote of edge samples. A single
+    top-left corner sample turned a coloured header band into the
+    whole slide/document background (design ruined, text unreadable).
+    Only a colour most edges agree on is a real page background."""
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(1, 1))
+    W, H = page.rect.width, page.rect.height
+    pts = [(6,6),(W-7,6),(6,H-7),(W-7,H-7),(W/2,6),(W/2,H-7),
+           (6,H/2),(W-7,H/2),(W/4,6),(3*W/4,H-7),(6,H/4),(W-7,3*H/4)]
+    vals=[]
+    for x,y in pts:
+        px,py=int(min(max(x,0),pix.width-1)),int(min(max(y,0),pix.height-1))
+        r,g,b=pix.pixel(px,py)[:3]
+        vals.append(f"{r:02X}{g:02X}{b:02X}")
+    from collections import Counter
+    color,n=Counter(vals).most_common(1)[0]
+    return color if n>=5 else "FFFFFF"
+
 def _cell_shade(page, x0, y0, x1, y1, pix=None):
     """Cell background from several inset samples (never one point, which
     can land on a glyph and turn the cell black)."""
@@ -1837,8 +1855,29 @@ def _ruled_grid(page, spans=None):
             "ys": ys, "merges": merges, "shade": shade, "cells": cells,
             "vertical": vertical}
 
+def _prune_grid(g):
+    """Drop entirely-empty outer columns/rows (page borders/header
+    bands leaked into the grid as blank columns in PPTX/Excel)."""
+    if not g: return g
+    xs,ys,cells,shade,merges=g["xs"],g["ys"],g.get("cells",{}),g.get("shade",{}),g.get("merges",[])
+    def col_empty(c): return not any(k[1]==c and v for k,v in cells.items())
+    def row_empty(r): return not any(k[0]==r and v for k,v in cells.items())
+    c0,c1=0,len(xs)-2
+    while c1>c0 and col_empty(c0): c0+=1
+    while c1>c0 and col_empty(c1): c1-=1
+    r0,r1=0,len(ys)-2
+    while r1>r0 and row_empty(r0): r0+=1
+    while r1>r0 and row_empty(r1): r1-=1
+    if (c0,r0)==(0,0) and c1==len(xs)-2 and r1==len(ys)-2: return g
+    g=dict(g); g["xs"]=xs[c0:c1+2]; g["ys"]=ys[r0:r1+2]
+    g["cells"]={(r-r0,c-c0):v for (r,c),v in cells.items() if r0<=r<=r1 and c0<=c<=c1}
+    g["shade"]={(r-r0,c-c0):v for (r,c),v in shade.items() if r0<=r<=r1 and c0<=c<=c1}
+    g["merges"]=[(max(a,r0)-r0,max(b,c0)-c0,min(c,r1)-r0,min(d,c1)-c0) for a,b,c,d in merges if c>=r0 and d>=c0 and a<=r1 and b<=c1]
+    g["bbox"]=pymupdf.Rect(g["xs"][0],g["ys"][0],g["xs"][-1],g["ys"][-1])
+    return g
+
 def _any_grid(page, spans=None):
-    return _rect_grid(page, spans) or _ruled_grid(page, spans)
+    return _prune_grid(_rect_grid(page, spans) or _ruled_grid(page, spans))
 
 def _outside_lines(page, spans, exclude_rects):
     """Text lines outside tables, reading order, with style — titles and
@@ -2186,6 +2225,8 @@ def _group_lines(lines, separators=()):
                 and abs(line["shape"][0]-g["shape"][0]) <= 14
                 and abs(line["shape"][2]-g["shape"][2]) <= 14
                 and line["shape"][1] >= g["shape"][3] - 4)
+            if line["rtl"] != last["rtl"]:
+                continue  # Arabic + English lines never share a box
             if line["shape"] is not None and g["shape"] is not None \
                     and not same_shape and not column_cells:
                 continue
@@ -2841,7 +2882,7 @@ def convert_pptx(pdf_bytes, password="", pages="", mode="design"):
                     bg, _cov = _dominant_color(page, r)
                     break
         if not bg:
-            bg = _sample_color(page, 6, 6)
+            bg = _page_bg_color(page)
         if bg and bg.upper() != "FFFFFF":
             try:
                 fill = slide.background.fill
@@ -2851,10 +2892,14 @@ def convert_pptx(pdf_bytes, password="", pages="", mode="design"):
                                            int(bg[4:6], 16))
             except Exception:
                 pass
+        if abs(page.rect.width*scale-W0)>2 or abs(page.rect.height*scale-H0)>2:
+            from pptx.enum.shapes import MSO_SHAPE as _MS
+            _pg=slide.shapes.add_shape(_MS.RECTANGLE,PEmu(int(ox*EMU_PT)),PEmu(int(oy*EMU_PT)),PEmu(int(page.rect.width*scale*EMU_PT)),PEmu(int(page.rect.height*scale*EMU_PT)))
+            _pg.fill.solid(); _pg.fill.fore_color.rgb=PRGB(255,255,255); _pg.line.fill.background(); _pg.shadow.inherit=False
         scanned_fallback = (not spans
                             and len(page.get_text().strip()) < 20)
         grid = None if (is_ocr or scanned_fallback) else \
-            (_any_grid(page, spans) or _pptx_cell_grid(page, spans))
+            (_any_grid(page, spans) or _prune_grid(_pptx_cell_grid(page, spans)))
         tables = []
         if not grid and not is_ocr and not scanned_fallback:
             try:

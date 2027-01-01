@@ -22,24 +22,7 @@ def too_large(e):
     # an HTML 413 used to surface as a misleading "connection failed".
     return {"ok": False, "error": "حجم الملفات أكبر من الحد المسموح "
             "(٦٠ ميجا مجموعًا) — قسّمها على مرتين أو صغّرها بأداة الضغط"}, 413
-STORE = {}  # token -> (bytes, filename, expiry); capped below so a busy
-# hour cannot OOM the 0.5GB free box and take every tool down with it.
-STORE_MAX_ITEMS = 40
-STORE_MAX_BYTES = 120 * 1024 * 1024
-BOOT = time.time()
-
-def store_put(token, data, name):
-    now = time.time()
-    for k in [k for k, v in STORE.items() if v[2] < now]:
-        STORE.pop(k, None)
-    STORE[token] = (data, name, now + 1800)
-    # Evict oldest first until under both caps (newest download survives).
-    while len(STORE) > STORE_MAX_ITEMS or \
-            sum(len(v[0]) for v in STORE.values()) > STORE_MAX_BYTES:
-        oldest = min(STORE, key=lambda k: STORE[k][2])
-        if oldest == token:
-            break
-        STORE.pop(oldest, None)
+STORE = {}  # token -> (docx_bytes, filename, expiry)  in-memory, ephemeral disk ok
 
 SITE_URL = os.environ.get("SITE_URL", "").rstrip("/")
 ADSENSE_CLIENT = os.environ.get("ADSENSE_CLIENT", "").strip()
@@ -114,22 +97,8 @@ def ads_txt():
 
 @app.get("/health")
 def health():
-    return {"ok": True, "ocr": bool(engine._tessdata()), "version": "2.3",
-            "uptime_s": int(time.time() - BOOT), "downloads_held": len(STORE)}
+    return {"ok": True, "ocr": bool(engine._tessdata()), "version": "2.2"}
 
-
-@app.errorhandler(404)
-def not_found(e):
-    if request.path.startswith(("/api/", "/download/")):
-        return {"ok": False, "error": "الرابط غير موجود أو انتهت صلاحية التنزيل — أعد العملية"}, 404
-    return e
-
-@app.errorhandler(500)
-def server_error(e):
-    # Never leak an HTML stack page to the JSON frontend.
-    if request.path.startswith(("/api/", "/download/", "/health")):
-        return {"ok": False, "error": "حدث خطأ مؤقت في المحرك — حاول مرة أخرى بعد لحظات"}, 500
-    return e
 
 # --- API for the static Cloudflare frontend (hybrid hosting) ---
 # The public site lives on Cloudflare (never sleeps, unlimited bandwidth);
@@ -145,8 +114,6 @@ def cors(resp):
         # Let the static frontend fetch the file as a blob and save it
         # itself; a plain cross-origin link silently fails on some phones.
         resp.headers["Access-Control-Expose-Headers"] = "Content-Disposition, Content-Length"
-    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
-    resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     return resp
 
 
@@ -183,7 +150,9 @@ def api_convert():
         return {"ok": False, "error": f"تعذر تحويل الملف: {e}"}, 422
     token = secrets.token_urlsafe(16)
     name = os.path.splitext(os.path.basename(f.filename))[0] + f"-{fmt if fmt!='word' else mode}.{ext}"
-    store_put(token, docx, name)
+    STORE[token] = (docx, name, time.time() + 1800)
+    for k in [k for k, v in STORE.items() if v[2] < time.time()]:
+        STORE.pop(k, None)
     # Download must point at this engine host, not SITE_URL (which may be
     # the Cloudflare frontend domain), and must be https or the browser
     # blocks it as mixed content from the https frontend.
@@ -220,7 +189,9 @@ def convert():
         return render_template("index.html", error=f"تعذر تحويل الملف: {e}"), 422
     token = secrets.token_urlsafe(16)
     name = os.path.splitext(os.path.basename(f.filename))[0] + f"-{fmt if fmt!='word' else mode}.{ext}"
-    store_put(token, docx, name)
+    STORE[token] = (docx, name, time.time() + 1800)
+    for k in [k for k, v in STORE.items() if v[2] < time.time()]:
+        STORE.pop(k, None)
     return render_template(
         "index.html", done=True, token=token, mode=mode, pages=npages, report=report,
         previews=[base64.b64encode(p).decode() for p in previews],
