@@ -188,7 +188,19 @@ def split_pdf(data, mode="ranges", ranges="", password="", stem="ملف"):
     doc = _open(data, password)
     total = doc.page_count
     groups = []  # (label, [0-based pages])
-    if mode == "every":
+    if mode == "bookmarks":
+        toc = [t for t in doc.get_toc() if t[0] == 1 and 1 <= t[2] <= total]
+        if len(toc) < 2:
+            raise ToolError("لا توجد عناوين رئيسية كافية للتقسيم بها — "
+                            "جرّب التقسيم بالنطاقات")
+        starts = sorted({t[2] for t in toc})
+        titles = {t[2]: t[1] for t in toc}
+        for i, st in enumerate(starts):
+            en = (starts[i + 1] - 1) if i + 1 < len(starts) else total
+            if en >= st:
+                label = re.sub(r"[^\w\u0600-\u06ff -]+", "", titles.get(st, ""))[:40].strip() or f"قسم-{i + 1}"
+                groups.append((label, list(range(st - 1, en))))
+    elif mode == "every":
         groups = [(f"صفحة-{i + 1}", [i]) for i in range(total)]
     else:
         spec = (ranges or "").translate(_AR_DIGITS)
@@ -222,9 +234,30 @@ _COMPRESS_LEVELS = {  # level -> (target dpi, jpeg quality, label)
 }
 
 
-def compress_pdf(data, level="medium", password=""):
+def compress_pdf(data, level="medium", password="", target_mb=""):
     if level not in _COMPRESS_LEVELS:
         raise ToolError("اختر مستوى ضغط صحيحًا")
+    # Target-size mode: try levels from light to extreme on fresh copies
+    # and stop at the first result that fits (best quality under the cap).
+    try:
+        target = float(str(target_mb).translate(_AR_DIGITS) or 0) * 1048576
+    except Exception:
+        target = 0
+    if target > 0 and len(data) > target:
+        best = None
+        for lv in ("low", "medium", "high", "extreme"):
+            out_lv, _, rep_lv = compress_pdf(data, lv, password)
+            best = (out_lv, rep_lv)
+            if len(out_lv) <= target:
+                rep_lv = dict(rep_lv)
+                rep_lv["note"] = (f"وصلنا لحجم {len(out_lv)/1048576:.3f} ميجا "
+                                  f"— تحت حد {target/1048576:g} ميجا بأعلى جودة ممكنة")
+                return out_lv, "compressed.pdf", rep_lv
+        out_lv, rep_lv = best
+        rep_lv = dict(rep_lv)
+        rep_lv["note"] = (f"أصغر حجم وصلنا له {len(out_lv)/1048576:.3f} ميجا "
+                          f"— أكبر من حد {target/1048576:g} ميجا، جرّب تقسيم الملف")
+        return out_lv, "compressed.pdf", rep_lv
     dpi, quality, label = _COMPRESS_LEVELS[level]
     doc = _open(data, password)
     before = len(data)
@@ -397,7 +430,7 @@ def _text_png(text, size_pt, color=(0.45, 0.45, 0.45), opacity=0.35,
     Returns (png_bytes, width_pt, height_pt)."""
     from PIL import Image, ImageDraw, ImageFont, features
     font_path = _arabic_font_path()
-    if not re.search(r"[\u0600-\u06ff]", text):
+    if not font_path:
         for cand in ("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
                      "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
                      "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"):
@@ -609,9 +642,28 @@ def extract_text_pdf(data, pages="", password=""):
         fixed = "\n".join(fix(line) for line in raw.splitlines() if line.strip())
         chars += len(fixed)
         parts.append(f"--- صفحة {p + 1} ---\n{fixed}")
+    if chars < 10 and scanned:
+        # Scanned file: OCR it directly instead of sending the user away.
+        try:
+            import engine as _e2
+            tessdata = _e2._tessdata()
+        except Exception:
+            tessdata = None
+        if tessdata:
+            parts, chars = [], 0
+            for p in targets:
+                try:
+                    tp = doc[p].get_textpage_ocr(
+                        language="ara+eng", dpi=300, tessdata=tessdata)
+                    raw = doc[p].get_text("text", textpage=tp)
+                except Exception:
+                    raw = ""
+                fixed = "\n".join(fix(line) for line in raw.splitlines()
+                                  if line.strip())
+                chars += len(fixed)
+                parts.append(f"--- صفحة {p + 1} ---\n{fixed}")
     if chars < 10:
-        raise ToolError("لا يوجد نص مدمج في الملف — جرّب أداة «OCR قابل "
-                        "للبحث» للصفحات الممسوحة")
+        raise ToolError("لا يوجد نص مدمج ولا نص مقروء بالمسح في الملف")
     text = "\n\n".join(parts) + "\n"
     out = text.encode("utf-8-sig")  # BOM so Windows opens Arabic correctly
     return out, "text.txt", {"pages": len(targets), "chars": chars,
@@ -760,7 +812,7 @@ def ocr_searchable_pdf(data, password=""):
     if not tessdata:
         raise ToolError("OCR غير متاح على هذا الخادم حاليًا")
     font_path = _arabic_font_path()
-    if not re.search(r"[\u0600-\u06ff]", text):
+    if not font_path:
         for cand in ("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
                      "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
                      "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"):
@@ -853,13 +905,21 @@ def crop_pdf(data, mode="auto", margin_mm=10, password=""):
                                 "note": f"قُصّت {cropped} صفحة"}
 
 
-def redact_pdf(data, terms="", password=""):
+def redact_pdf(data, terms="", password="", auto="none"):
     """Permanently black out every occurrence of the given words/phrases
     (real redaction: the underlying text is removed, not just covered)."""
     wanted = [t.strip() for t in re.split(r"[\n,،;]+", terms or "")
               if t.strip()]
-    if not wanted:
-        raise ToolError("اكتب الكلمة أو العبارة المراد حجبها")
+    patterns = []
+    if auto in ("email", "all"):
+        patterns.append(re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+"))
+    if auto in ("url", "all"):
+        patterns.append(re.compile(r"(?:https?://|www\.)\S+", re.I))
+    if auto in ("phone", "all"):
+        patterns.append(re.compile(
+            r"(?:\+?\d[\d\s\-]{7,}\d|[٠-٩][٠-٩\s\-]{7,}[٠-٩])"))
+    if not wanted and not patterns:
+        raise ToolError("اكتب الكلمة أو العبارة المراد حجبها، أو اختر حجبًا تلقائيًا")
     doc = _open(data, password)
     hits = 0
     for p in range(doc.page_count):
@@ -869,6 +929,14 @@ def redact_pdf(data, terms="", password=""):
             for rect in page.search_for(term):
                 page.add_redact_annot(rect, fill=(0, 0, 0))
                 page_hits += 1
+        if patterns:
+            for w in page.get_text("words"):
+                token = w[4].strip("،؛:()[]{}<>«»\"")
+                if any(pat.fullmatch(token) or pat.search(token)
+                       for pat in patterns):
+                    page.add_redact_annot(pymupdf.Rect(w[:4]),
+                                          fill=(0, 0, 0))
+                    page_hits += 1
         if page_hits:
             page.apply_redactions(
                 images=pymupdf.PDF_REDACT_IMAGE_PIXELS,
@@ -876,7 +944,7 @@ def redact_pdf(data, terms="", password=""):
                 text=pymupdf.PDF_REDACT_TEXT_REMOVE)
             hits += page_hits
     if not hits:
-        raise ToolError("لم يُعثر على النص المطلوب داخل الملف — "
+        raise ToolError("لم يُعثر على المطلوب حجبه داخل الملف — "
                         "تأكد من كتابته كما يظهر تمامًا")
     try:
         doc.set_metadata({})
@@ -1008,7 +1076,7 @@ def video_to_mp3(filename, data, quality="192", start="", end=""):
             "-b:a", br + "k", "-ar", "44100", "-id3v2_version", "3", out],
         f"صوت MP3 بجودة {br} كيلوبت — بدون علامة مائية")
 
-def audio_convert(filename, data, fmt="mp3", quality="192"):
+def audio_convert(filename, data, fmt="mp3", quality="192", start="", end="", normalize="0"):
     """MP3/WAV/M4A/OGG/FLAC/AAC -> MP3/WAV/M4A/OGG."""
     if os.path.splitext(filename or "")[1].lower() not in (
             ".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".opus", ".wma"):
@@ -1019,9 +1087,13 @@ def audio_convert(filename, data, fmt="mp3", quality="192"):
              "wav": ["-codec:a", "pcm_s16le"],
              "m4a": ["-codec:a", "aac", "-b:a", br + "k"],
              "ogg": ["-codec:a", "libvorbis", "-b:a", br + "k"]}[fmt]
-    return _media_convert(filename, data, fmt,
-                          lambda src, out: ["-i", src, "-vn"] + codec + [out],
-                          f"تحويل صوت إلى {fmt.upper()} بجودة {br} كيلوبت")
+    af = (["-af", "loudnorm=I=-16:TP=-1.5:LRA=11"]
+          if str(normalize) in ("1", "true", "on") else [])
+    return _media_convert(
+        filename, data, fmt,
+        lambda src, out: _trim_args(start, end) + ["-i", src, "-vn"] + af + codec + [out],
+        f"تحويل صوت إلى {fmt.upper()} بجودة {br} كيلوبت"
+        + (" مع توحيد مستوى الصوت" if af else ""))
 
 def video_convert(filename, data, fmt="mp4", quality="balanced",
                   scale="original", start="", end=""):
@@ -1109,6 +1181,284 @@ def image_convert(files, fmt="jpg", quality="88", width="original"):
     zipped = _zip(out_items)
     return zipped, "images.zip", {"size": len(zipped), "note": note}
 
+
+
+# ------------------------------------------------- audit additions (2027)
+# Strongest free additions within the existing stack (PyMuPDF native):
+# compare / info / sanitize / resize / grayscale / flatten / add-pages /
+# image OCR. No new dependency, no payment, Arabic-first reports.
+def compare_pdfs(files, password=""):
+    """Two PDFs -> Arabic text-diff report (page by page, line by line)."""
+    import difflib
+    if len(files) != 2:
+        raise ToolError("اختر ملفين PDF بالضبط للمقارنة")
+    docs = []
+    for name, data in files:
+        try:
+            docs.append(_open(data, password))
+        except ToolError as e:
+            raise ToolError(f"«{name}»: {e}")
+    a, b = docs
+    try:
+        import engine as _eng
+        fix = _eng.fix_arabic
+    except Exception:
+        fix = lambda t: t  # noqa: E731
+    def lines(doc, p):
+        if p >= doc.page_count:
+            return []
+        return [fix(l).strip() for l in
+                doc[p].get_text("text", sort=True).splitlines() if l.strip()]
+    total = max(a.page_count, b.page_count)
+    changed, added, removed, out = [], 0, 0, [
+        f"مقارنة: «{files[0][0]}» ({a.page_count} صفحة) "
+        f"مقابل «{files[1][0]}» ({b.page_count} صفحة)", ""]
+    for p in range(total):
+        la, lb = lines(a, p), lines(b, p)
+        if la == lb:
+            continue
+        changed.append(p + 1)
+        out.append(f"===== صفحة {p + 1} =====")
+        for line in difflib.unified_diff(la, lb, lineterm="", n=1):
+            if line.startswith("---") or line.startswith("+++"):
+                continue
+            if line.startswith("+"):
+                added += 1
+                out.append("أُضيف: " + line[1:])
+            elif line.startswith("-"):
+                removed += 1
+                out.append("حُذف: " + line[1:])
+            elif line.startswith("@@"):
+                continue
+            else:
+                out.append("سياق: " + line[1:])
+        out.append("")
+    if not changed:
+        out.append("الملفان متطابقان نصيًا في كل الصفحات.")
+    summary = (f"صفحات مختلفة: {len(changed)} من {total}"
+               + (f" ({'، '.join(map(str, changed[:30]))})" if changed else "")
+               + f" — أسطر مضافة {added} ومحذوفة {removed}")
+    out.insert(1, summary)
+    data = ("\n".join(out) + "\n").encode("utf-8-sig")
+    return data, "compare.txt", {"pages": total, "changed_pages": changed,
+                                 "added": added, "removed": removed,
+                                 "note": summary}
+
+
+def pdf_info(data, password="", stem="ملف"):
+    doc = _open(data, password)
+    meta = doc.metadata or {}
+    fonts, images, chars, scanned, annots, links, widgets = set(), 0, 0, [], 0, 0, 0
+    sizes = {}
+    for p in range(doc.page_count):
+        page = doc[p]
+        for f in page.get_fonts():
+            fonts.add(f[3] or f[4])
+        images += len(page.get_images(full=True))
+        t = page.get_text().strip()
+        chars += len(t)
+        if len(t) < 20:
+            scanned.append(p + 1)
+        annots += len(list(page.annots() or []))
+        links += len(page.get_links())
+        widgets += len(list(page.widgets() or []))
+        key = f"{round(page.rect.width*25.4/72)}×{round(page.rect.height*25.4/72)} مم"
+        sizes[key] = sizes.get(key, 0) + 1
+    toc = doc.get_toc()
+    lines = [f"تقرير فحص: {stem}", "",
+             f"الصفحات: {doc.page_count}",
+             f"الحجم: {len(data)/1048576:.2f} ميجا",
+             f"مقاسات الصفحات: " + "، ".join(f"{k} ({v})" for k, v in sizes.items()),
+             f"النص المدمج: {chars} حرفًا",
+             f"صفحات تبدو ممسوحة (بلا نص): {len(scanned)}"
+             + (f" ({'، '.join(map(str, scanned[:30]))})" if scanned else ""),
+             f"الصور المدمجة: {images}",
+             f"الخطوط: {len(fonts)}" + (f" — {'، '.join(sorted(fonts)[:20])}" if fonts else ""),
+             f"عناوين/فهرس داخلي: {len(toc)}",
+             f"تعليقات: {annots} — روابط: {links} — حقول نموذج: {widgets}",
+             f"ملفات مرفقة: {doc.embfile_count()}",
+             f"محمي بكلمة مرور: {'نعم' if doc.is_encrypted else 'لا'}", "",
+             "بيانات الملف:"]
+    for k in ("title", "author", "subject", "keywords", "creator",
+              "producer", "creationDate", "modDate"):
+        if meta.get(k):
+            lines.append(f"- {k}: {meta[k]}")
+    if scanned:
+        lines += ["", "نصيحة: الصفحات الممسوحة تحتاج أداة «OCR قابل للبحث» "
+                      "لتصبح قابلة للبحث والنسخ."]
+    out = ("\n".join(lines) + "\n").encode("utf-8-sig")
+    return out, "info.txt", {"pages": doc.page_count, "chars": chars,
+                             "scanned_pages": scanned,
+                             "note": f"{doc.page_count} صفحة — {chars} حرف نص — "
+                                     f"{len(scanned)} صفحة ممسوحة"}
+
+
+def sanitize_pdf(data, password="", title="", author="",
+                 remove_links="0"):
+    """Strip metadata/JS/attachments/thumbnails (privacy) while keeping
+    the visible content, OCR hidden layer and form values intact."""
+    doc = _open(data, password)
+    before_meta = {k: v for k, v in (doc.metadata or {}).items() if v}
+    emb = doc.embfile_count()
+    try:
+        doc.scrub(attached_files=True, clean_pages=True,
+                  embedded_files=True, hidden_text=False, javascript=True,
+                  metadata=True, redactions=True, redact_images=0,
+                  remove_links=str(remove_links) in ("1", "true", "on"),
+                  reset_fields=False, reset_responses=False,
+                  thumbnails=True, xml_metadata=True)
+    except TypeError:
+        doc.set_metadata({})
+        for i in range(doc.embfile_count() - 1, -1, -1):
+            try:
+                doc.embfile_del(i)
+            except Exception:
+                pass
+    new_meta = {}
+    if title.strip():
+        new_meta["title"] = title.strip()
+    if author.strip():
+        new_meta["author"] = author.strip()
+    if new_meta:
+        doc.set_metadata(new_meta)
+    out = _save(doc, garbage=4, clean=True)
+    return out, "clean.pdf", {
+        "pages": doc.page_count, "size": len(out),
+        "note": f"نُظّف الملف: حُذفت البيانات الوصفية ({len(before_meta)}) "
+                f"والمرفقات ({emb}) وأي جافاسكربت — المحتوى كما هو"}
+
+
+_PAGE_SIZES = {"a4": (595.28, 841.89), "a5": (419.53, 595.28),
+               "letter": (612, 792), "legal": (612, 1008)}
+
+
+def resize_pages_pdf(data, size="a4", mode="fit", password=""):
+    """Normalize every page to A4/A5/Letter/Legal, fit (white margins,
+    nothing cut) or fill (crop to fill). Orientation kept per page."""
+    if size not in _PAGE_SIZES:
+        raise ToolError("اختر مقاس صفحة صحيحًا")
+    doc = _open(data, password)
+    out_doc = pymupdf.open()
+    for p in range(doc.page_count):
+        src = doc[p]
+        pw, ph = _PAGE_SIZES[size]
+        if src.rect.width > src.rect.height:
+            pw, ph = ph, pw
+        page = out_doc.new_page(width=pw, height=ph)
+        if mode == "fill":
+            scale = max(pw / src.rect.width, ph / src.rect.height)
+            w, h = src.rect.width * scale, src.rect.height * scale
+            rect = pymupdf.Rect((pw - w) / 2, (ph - h) / 2,
+                                (pw + w) / 2, (ph + h) / 2)
+            page.show_pdf_page(rect, doc, p, clip=src.rect)
+        else:
+            margin = 18
+            rect = pymupdf.Rect(margin, margin, pw - margin, ph - margin)
+            page.show_pdf_page(rect, doc, p, keep_proportion=True)
+    out = _save(out_doc)
+    return out, "resized.pdf", {"pages": doc.page_count, "size": len(out),
+                                "note": f"كل الصفحات أصبحت {size.upper()} "
+                                        f"({'ملء الصفحة' if mode == 'fill' else 'احتواء كامل بلا قص'})"}
+
+
+def grayscale_pdf(data, password=""):
+    """True vector grayscale (recolor) — text stays text, ink saved."""
+    doc = _open(data, password)
+    try:
+        doc.recolor(1)
+    except Exception:
+        for p in range(doc.page_count):
+            doc[p].recolor(1)
+    out = _save(doc, garbage=4, clean=True)
+    return out, "grayscale.pdf", {
+        "pages": doc.page_count, "size": len(out),
+        "size_before": len(data), "size_after": len(out),
+        "saved_percent": round(100 * (len(data) - len(out)) / len(data), 1)
+        if len(data) else 0,
+        "note": "تحولت الألوان لدرجات رمادي — النص بقى نصًا قابلًا للبحث"}
+
+
+def flatten_pdf(data, password=""):
+    """Bake annotations + form fields into permanent page content."""
+    doc = _open(data, password)
+    annots = sum(len(list(doc[p].annots() or []))
+                 for p in range(doc.page_count))
+    widgets = sum(len(list(doc[p].widgets() or []))
+                  for p in range(doc.page_count))
+    if not annots and not widgets:
+        raise ToolError("لا توجد تعليقات أو حقول نموذج في هذا الملف لتثبيتها")
+    doc.bake(annots=True, widgets=True)
+    out = _save(doc, garbage=4, clean=True)
+    return out, "flattened.pdf", {
+        "pages": doc.page_count, "size": len(out),
+        "note": f"ثُبّت {annots} تعليقًا و{widgets} حقلًا داخل الصفحات نهائيًا"}
+
+
+def add_pages_pdf(data, kind="blank", position="end", count="1",
+                  password=""):
+    """Insert blank A4 pages or copies of the first page."""
+    doc = _open(data, password)
+    try:
+        n = max(1, min(50, int(str(count).translate(_AR_DIGITS) or 1)))
+    except Exception:
+        n = 1
+    if doc.page_count + n > MAX_PAGES:
+        raise ToolError(f"الناتج كبير جدًا — الحد {MAX_PAGES} صفحة")
+    try:
+        pos = int(str(position).translate(_AR_DIGITS))
+        at = max(0, min(doc.page_count, pos - 1))
+    except Exception:
+        at = 0 if position == "start" else doc.page_count
+    base = doc[0].rect
+    for i in range(n):
+        if kind == "copy":
+            doc.copy_page(0, at + i)
+        else:
+            doc.new_page(pno=at + i, width=base.width, height=base.height)
+    out = _save(doc)
+    return out, "pages-added.pdf", {
+        "pages_before": doc.page_count - n, "pages_after": doc.page_count,
+        "size": len(out),
+        "note": f"أُضيفت {n} صفحة {'منسوخة' if kind == 'copy' else 'فارغة'}"}
+
+
+def ocr_image(files):
+    """Image(s) -> Arabic/English text via the same Tesseract engine."""
+    if not files:
+        raise ToolError("اختر صورة واحدة على الأقل")
+    try:
+        import engine as _eng
+        tessdata = _eng._tessdata()
+        fix = _eng.fix_arabic
+    except Exception:
+        tessdata, fix = None, (lambda t: t)
+    if not tessdata:
+        raise ToolError("OCR غير متاح على هذا الخادم حاليًا")
+    parts, chars = [], 0
+    for name, data in files[:20]:
+        doc = pymupdf.open()
+        try:
+            pix = pymupdf.Pixmap(data)
+        except Exception:
+            raise ToolError(f"تعذرت قراءة الصورة: {name}")
+        page = doc.new_page(width=pix.width * 72 / 200,
+                            height=pix.height * 72 / 200)
+        page.insert_image(page.rect, stream=data)
+        try:
+            tp = page.get_textpage_ocr(language="ara+eng", dpi=300,
+                                       tessdata=tessdata)
+            raw = page.get_text("text", textpage=tp)
+        except Exception:
+            raw = ""
+        fixed = "\n".join(fix(l) for l in raw.splitlines() if l.strip())
+        chars += len(fixed)
+        parts.append(f"--- {name} ---\n{fixed}")
+        doc.close()
+    if chars < 3:
+        raise ToolError("لم نجد نصًا مقروءًا في الصورة — جرّب صورة أوضح وأقرب")
+    out = ("\n\n".join(parts) + "\n").encode("utf-8-sig")
+    return out, "image-text.txt", {"chars": chars, "size": len(out),
+                                   "note": f"استُخرج {chars} حرفًا من الصورة"}
 
 def thumbnail_pdf(data, password="", width=340):
     """First-page preview thumbnail (fallback when client-side pdf.js
@@ -1331,7 +1681,8 @@ def register(app, store, public_base):
             elif tool == "compress":
                 f, raw = one_pdf()
                 data, suffix, report = compress_pdf(
-                    raw, form.get("level", "medium"), pw)
+                    raw, form.get("level", "medium"), pw,
+                    form.get("target_mb", ""))
                 name = f"{_stem(f.filename)}-{suffix}"
             elif tool == "rotate":
                 f, raw = one_pdf()
@@ -1419,7 +1770,7 @@ def register(app, store, public_base):
             elif tool == "redact":
                 f, raw = one_pdf()
                 data, suffix, report = redact_pdf(
-                    raw, form.get("terms", ""), pw)
+                    raw, form.get("terms", ""), pw, form.get("auto", "none"))
                 name = f"{_stem(f.filename)}-{suffix}"
             elif tool == "office-to-pdf":
                 f = request.files.get("office")
@@ -1439,7 +1790,8 @@ def register(app, store, public_base):
                 elif tool == "audio-convert":
                     data, suffix, report = audio_convert(
                         f.filename, raw, form.get("format", "mp3"),
-                        form.get("quality", "192"))
+                        form.get("quality", "192"), form.get("start", ""),
+                        form.get("end", ""), form.get("normalize", "0"))
                 else:
                     data, suffix, report = video_convert(
                         f.filename, raw, form.get("format", "mp4"),
@@ -1460,6 +1812,45 @@ def register(app, store, public_base):
                 imgs={k:v.read() for k,v in request.files.items() if k.startswith("edit_image_") and v.filename}
                 data, suffix, report = edit_pdf(raw, form.get("operations","[]"), pw, imgs)
                 name = f"{_stem(f.filename)}-{suffix}"
+            elif tool == "compare-pdf":
+                files = many("pdfs", (".pdf",), check_ext=False)
+                data, suffix, report = compare_pdfs(files, pw)
+                name = f"{_stem(files[0][0])}-{suffix}" if files else suffix
+            elif tool == "pdf-info":
+                f, raw = one_pdf()
+                data, suffix, report = pdf_info(raw, pw, _stem(f.filename))
+                name = f"{_stem(f.filename)}-{suffix}"
+            elif tool == "sanitize-pdf":
+                f, raw = one_pdf()
+                data, suffix, report = sanitize_pdf(
+                    raw, pw, form.get("title", ""), form.get("author", ""),
+                    form.get("remove_links", "0"))
+                name = f"{_stem(f.filename)}-{suffix}"
+            elif tool == "resize-pages":
+                f, raw = one_pdf()
+                data, suffix, report = resize_pages_pdf(
+                    raw, form.get("size", "a4"), form.get("mode", "fit"), pw)
+                name = f"{_stem(f.filename)}-{suffix}"
+            elif tool == "grayscale-pdf":
+                f, raw = one_pdf()
+                data, suffix, report = grayscale_pdf(raw, pw)
+                name = f"{_stem(f.filename)}-{suffix}"
+            elif tool == "flatten-pdf":
+                f, raw = one_pdf()
+                data, suffix, report = flatten_pdf(raw, pw)
+                name = f"{_stem(f.filename)}-{suffix}"
+            elif tool == "add-pages":
+                f, raw = one_pdf()
+                data, suffix, report = add_pages_pdf(
+                    raw, form.get("kind", "blank"),
+                    form.get("position", "end"), form.get("count", "1"), pw)
+                name = f"{_stem(f.filename)}-{suffix}"
+            elif tool == "ocr-image":
+                files = many("images", (".png", ".jpg", ".jpeg", ".webp",
+                                        ".bmp", ".gif"))
+                data, suffix, report = ocr_image(files)
+                name = f"{_stem(files[0][0], 'صورة')}-{suffix}" if files \
+                    else suffix
             elif tool == "thumbnail":
                 f, raw = one_pdf()
                 return {"ok": True, **thumbnail_pdf(raw, pw)}
@@ -1479,4 +1870,6 @@ def register(app, store, public_base):
             "protect", "unlock", "extract-text", "extract-images",
             "organize", "repair", "ocr-searchable", "crop", "redact",
             "office-to-pdf", "video-to-mp3", "audio-convert",
-            "video-convert", "image-convert", "edit-pdf", "thumbnail"]}
+            "video-convert", "image-convert", "edit-pdf", "thumbnail",
+            "compare-pdf", "pdf-info", "sanitize-pdf", "resize-pages",
+            "grayscale-pdf", "flatten-pdf", "add-pages", "ocr-image"]}
