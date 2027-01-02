@@ -127,7 +127,7 @@ def _ocr_spans(page):
     if not td:
         return None
     try:
-        tp = page.get_textpage_ocr(language="ara+eng", dpi=300, tessdata=td)
+        tp = page.get_textpage_ocr(language="ara+eng", dpi=max(120,min(300,int(2400/max(page.rect.width,1)*72))), tessdata=td)
         d = page.get_text("dict", textpage=tp)
     except Exception:
         return None
@@ -144,6 +144,15 @@ def _ocr_spans(page):
 def _image_coverage(page):
     area=page.rect.width*page.rect.height or 1
     return max([pymupdf.Rect(i["bbox"]).get_area()/area for i in page.get_image_info(xrefs=True)] or [0])
+
+def _is_flattened(page):
+    """Flattened slide PDF (PowerPoint export): one full-page raster
+    carries the whole design, native text sits on top, and panel/photo
+    images repeat inside it. Re-adding those images/shapes duplicates
+    everything (System_Unit.pdf, 2027-01-02)."""
+    area=page.rect.width*page.rect.height or 1
+    return any(pymupdf.Rect(i["bbox"]).get_area()>0.9*area
+               for i in page.get_image_info(xrefs=True))
 
 def _ocr_text_color(page,bbox):
     """Glyph colour = cluster farthest from dominant background in OCR box."""
@@ -171,7 +180,7 @@ def _page_spans(page, report=None):
     merges, deduped against native spans."""
     spans = _spans(page)
     chars = sum(len(s["text"].strip()) for s, _ in spans)
-    designed = _image_coverage(page) > 0.40 and chars < 400
+    designed = _image_coverage(page) > 0.40 and chars < 400 and not (_is_flattened(page) and chars >= 20)
     if chars < 20 or designed:
         ocr = _ocr_spans(page)
         if ocr:
@@ -203,13 +212,18 @@ def _text_free_clip(page, rect, spans, zoom=2.0):
     pix=page.get_pixmap(matrix=pymupdf.Matrix(1,1))
     for s,_ in spans:
         r=pymupdf.Rect(s["bbox"])
+        r=pymupdf.Rect(r.x0-2,r.y0-r.height*0.22,r.x1+2,r.y1+r.height*0.12)
         if r.intersects(rect):
             # fill with local background, not white bars over dark design
-            pts=[(r.x0-3,(r.y0+r.y1)/2),(r.x1+3,(r.y0+r.y1)/2),((r.x0+r.x1)/2,r.y0-3),((r.x0+r.x1)/2,r.y1+3)]
-            cols=[]
-            for px,py in pts:
-                if 0<=px<pix.width and 0<=py<pix.height: cols.append(pix.pixel(int(px),int(py))[:3])
-            fill=tuple(sum(c[i] for c in cols)/len(cols)/255 for i in range(3)) if cols else (1,1,1)
+            from collections import Counter
+            cols=Counter()
+            for fx in [i/12 for i in range(13)]:
+                for px,py in [(r.x0+fx*r.width,r.y0-4),(r.x0+fx*r.width,r.y1+4)]:
+                    if 0<=px<pix.width and 0<=py<pix.height: cols[tuple(v//16*16 for v in pix.pixel(int(px),int(py))[:3])]+=1
+            for fy in [i/6 for i in range(7)]:
+                for px,py in [(r.x0-4,r.y0+fy*r.height),(r.x1+4,r.y0+fy*r.height)]:
+                    if 0<=px<pix.width and 0<=py<pix.height: cols[tuple(v//16*16 for v in pix.pixel(int(px),int(py))[:3])]+=1
+            fill=tuple(v/255 for v in cols.most_common(1)[0][0]) if cols else (1,1,1)
             p.add_redact_annot(r,fill=fill)
     try:
         p.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_PIXELS,
@@ -1439,10 +1453,18 @@ def convert_docx_native(pdf_bytes, password="", pages="", mode="design"):
             items.append({"kind": "table",
                           "bbox": (g["bbox"].x0, g["bbox"].y0,
                                    g["bbox"].x1, g["bbox"].y1), "grid": g})
+        _flat = _is_flattened(page)
+        _seen_boxes = set()
         for img in page.get_image_info(xrefs=True):
+            if _flat:
+                continue  # flattened slide: panels/photos already in design raster; keep Word text clean, no duplicates
             if _is_shadow_image(img):
                 continue
             r = pymupdf.Rect(img["bbox"])
+            _bk = (round(r.x0), round(r.y0), round(r.x1), round(r.y1))
+            if _bk in _seen_boxes:
+                continue
+            _seen_boxes.add(_bk)
             if r.width < 24 or r.height < 24:
                 continue
             if r.get_area() > 0.92*W*H and not any(s.get("ocr") for s,_ in spans):
@@ -2638,8 +2660,7 @@ def _pptx_images(slide, src, page, tx, ty, scale, lines, exclude_rects,
             skipped += 1
             continue
         r = pymupdf.Rect(img["bbox"])
-        key = (img.get("xref"), round(r.x0), round(r.y0),
-               round(r.x1), round(r.y1))
+        key = (round(r.x0), round(r.y0), round(r.x1), round(r.y1))
         if key in seen:
             continue
         seen.add(key)
@@ -2930,10 +2951,10 @@ def convert_pptx(pdf_bytes, password="", pages="", mode="design"):
             _pg.fill.solid(); _pg.fill.fore_color.rgb=PRGB(255,255,255); _pg.line.fill.background(); _pg.shadow.inherit=False
         scanned_fallback = (not spans
                             and len(page.get_text().strip()) < 20)
-        grid = None if (is_ocr or scanned_fallback) else \
+        grid = None if (is_ocr or scanned_fallback or _is_flattened(page)) else \
             (_any_grid(page, spans) or _prune_grid(_pptx_cell_grid(page, spans)))
         tables = []
-        if not grid and not is_ocr and not scanned_fallback:
+        if not grid and not is_ocr and not scanned_fallback and not _is_flattened(page):
             try:
                 tables = page.find_tables().tables
             except Exception:
@@ -2950,12 +2971,29 @@ def convert_pptx(pdf_bytes, password="", pages="", mode="design"):
             if r.height < 3 and r.width > 0.35*page.rect.width:
                 separators.append((r.x0, (r.y0+r.y1)/2, r.x1))
         groups = _group_lines(lines, separators)
-        n_shapes = _pptx_native_shapes(slide, page, tx, ty, scale,
-                                       exclude, report, lines)
-        pics, panels = _pptx_images(slide, src, page, tx, ty, scale,
-                                    lines, exclude, report,
-                                    scanned_fallback=scanned_fallback,
-                                    spans=spans)
+        if _is_flattened(page) and not scanned_fallback:
+            # Design already complete in the full-page raster: one
+            # text-free background + native editable text only. Adding
+            # panel/photo images or vector shapes again duplicates them.
+            grid = None; tables = []
+            try:
+                data = _text_free_clip(page, page.rect, spans,
+                                       min(1.5, 1920/max(page.rect.width,1)))
+                pic = slide.shapes.add_picture(
+                    io.BytesIO(data), PEmu(int(tx(0)*EMU_PT)),
+                    PEmu(int(ty(0)*EMU_PT)),
+                    width=PEmu(int(page.rect.width*scale*EMU_PT)),
+                    height=PEmu(int(page.rect.height*scale*EMU_PT)))
+                pic.name = "خلفية"; pics, panels, n_shapes = 1, 0, 0
+            except Exception:
+                pics, panels, n_shapes = 0, 0, 0
+        else:
+            n_shapes = _pptx_native_shapes(slide, page, tx, ty, scale,
+                                           exclude, report, lines)
+            pics, panels = _pptx_images(slide, src, page, tx, ty, scale,
+                                        lines, exclude, report,
+                                        scanned_fallback=scanned_fallback,
+                                        spans=spans)
         n_tables_before = report["tables"]
         if grid:
             _pptx_native_table(slide, grid, tx, ty, scale, report)
@@ -2988,10 +3026,38 @@ def convert_pptx(pdf_bytes, password="", pages="", mode="design"):
                      "Bold" in s["font"], s["size"],
                      _color_hex(s.get("color", 0))))
             _pptx_native_table(slide, g, tx, ty, scale, report)
-        for group in groups:
-            _pptx_group_box(slide, group, tx, ty, scale, report,
-                            page_w=page.rect.width)
-        report["text_boxes"] += len(groups)
+        if _is_flattened(page) and not scanned_fallback:
+            # exact per-line boxes: grouping merged columns/cells on
+            # flattened slides and text drifted from its panel
+            from pptx.enum.text import PP_ALIGN as _PA, MSO_ANCHOR as _MA
+            for line in lines:
+                x0,y0,x1,y1 = line["bbox"]
+                w=max(x1-x0,20); h=max(y1-y0,14)
+                tb=slide.shapes.add_textbox(PEmu(int(tx(x0-w*0.06)*EMU_PT)),PEmu(int(ty(y0-2)*EMU_PT)),PEmu(int(w*1.12*scale*EMU_PT)),PEmu(int((h+6)*scale*EMU_PT)))
+                tb.name="مربع نص"; tf=tb.text_frame; tf.word_wrap=False
+                tf.margin_left=tf.margin_right=tf.margin_top=tf.margin_bottom=0
+                tf.vertical_anchor=_MA.MIDDLE
+                p=tf.paragraphs[0]
+                p.alignment=_PA.RIGHT if line["rtl"] else _PA.LEFT
+                p._p.get_or_add_pPr().set('rtl','1' if line["rtl"] else '0')
+                est=sum(0.20 if ch==" " else 0.38 for ch in line["text"])*line["size"]
+                fsize=line["size"]*scale*min(0.98,(w*1.10)/max(est,1))
+                sampled=None
+                for run in line["runs"]:
+                    col=run["color"]
+                    if col in ("000000","00000","0"):
+                        if sampled is None:
+                            sc=_ocr_text_color(page,line["bbox"])
+                            sampled=f"{sc:06X}" if sc else "FFD400"
+                        col=sampled
+                    _pptx_set_run(p.add_run(),run["text"],max(fsize,6),run["bold"],run["italic"],col)
+                report["texts"].append(line["text"])
+            report["text_boxes"] += len(lines)
+        else:
+            for group in groups:
+                _pptx_group_box(slide, group, tx, ty, scale, report,
+                                page_w=page.rect.width)
+            report["text_boxes"] += len(groups)
         report["lines"] += len(lines)
         report["pictures"] += pics
         report["images"] += pics
