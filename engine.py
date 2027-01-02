@@ -66,6 +66,10 @@ def fix_arabic(t: str) -> str:
     if m:
         t = f"{m.group(1)} ({m.group(2)})"
     # common extraction noise: space before punctuation, doubled spaces
+    # LibreOffice visual-order لا inside words: المالحظة/ثالث مرات/بال اجتهاد
+    t = t.replace("المالحظة", "الملاحظة").replace("مالحظة", "ملاحظة")
+    t = re.sub(r"ثالث(?=\s+مرات)", "ثلاث", t)
+    t = re.sub(r"(?<!\w)بال(?=\s+\w)", "بلا", t)
     t = re.sub(r"\s+([،.؛:!?؟%٪])", r"\1", t)
     t = re.sub(r"[ \t]{2,}", " ", t)
     return t.strip()
@@ -839,6 +843,23 @@ def _docx_tables(page, chars):
                         cands.append(g)
         except Exception:
             pass
+    # Reject page-layout "grids": a designed slide/panel page tiled by
+    # filled rectangles is not a table. Real tables have most cells
+    # filled and do not swallow nearly the whole page in <=2 columns.
+    page_area = page.rect.width * page.rect.height
+    sane = []
+    for g in cands:
+        cells = g.get("cells", {})
+        rows = max(1, len(g.get("ys", [])) - 1)
+        cols = max(1, len(g.get("xs", [])) - 1)
+        filled = sum(1 for v in cells.values() if v)
+        area_ratio = g["bbox"].get_area() / page_area if page_area else 0
+        if cols <= 2 and area_ratio > 0.45:
+            continue
+        if rows * cols >= 6 and filled / (rows * cols) < 0.45:
+            continue
+        sane.append(g)
+    cands = sane
     accepted = []
     for g in sorted(cands, key=lambda g: -g["score"]):
         overlap = False
@@ -1419,6 +1440,8 @@ def convert_docx_native(pdf_bytes, password="", pages="", mode="design"):
                           "bbox": (g["bbox"].x0, g["bbox"].y0,
                                    g["bbox"].x1, g["bbox"].y1), "grid": g})
         for img in page.get_image_info(xrefs=True):
+            if _is_shadow_image(img):
+                continue
             r = pymupdf.Rect(img["bbox"])
             if r.width < 24 or r.height < 24:
                 continue
@@ -2501,15 +2524,14 @@ def _pptx_native_shapes(slide, page, tx, ty, scale, exclude_rects, report, lines
                     PEmu(int(tx(p2.x)*EMU_PT)), PEmu(int(ty(p2.y)*EMU_PT)))
             elif kinds and all(k == "l" for k in kinds) and len(items) <= 40 \
                     and dr.get("fill"):
-                pts = [(items[0][1].x*scale, items[0][1].y*scale)]
-                pts += [(it[2].x*scale, it[2].y*scale) for it in items]
+                pts = [(tx(items[0][1].x), ty(items[0][1].y))]
+                pts += [(tx(it[2].x), ty(it[2].y)) for it in items]
+                # build_freeform local units are slide points here;
+                # scale converts local unit -> EMU. Passing EMU coords
+                # AND scale=EMU_PT made shapes 12700x too large.
                 fb = slide.shapes.build_freeform(
-                    PEmu(int(tx(pts[0][0]/scale)*EMU_PT)),
-                    PEmu(int(ty(pts[0][1]/scale)*EMU_PT)), scale=EMU_PT)
-                fb.add_line_segments(
-                    [(PEmu(int(tx(px/scale)*EMU_PT)),
-                      PEmu(int(ty(py/scale)*EMU_PT))) for px, py in pts[1:]],
-                    close=True)
+                    pts[0][0], pts[0][1], scale=EMU_PT)
+                fb.add_line_segments(pts[1:], close=True)
                 shp = fb.convert_to_shape()
             else:
                 if "c" in kinds and 0.62 < r.width/max(r.height, 1) < 1.6 \
@@ -2593,6 +2615,13 @@ def _dominant_color(page, rect):
     except Exception:
         return None, 0.0
 
+
+def _is_shadow_image(img):
+    """LibreOffice/Office PDFs carry shape shadows as DeviceGray images
+    with a mask; extracting them without the mask yields a solid black
+    rectangle that covers the whole slide/page (design ruined)."""
+    return bool(img.get("has-mask")) and str(img.get("cs-name","")).lower().startswith("devicegray")
+
 def _pptx_images(slide, src, page, tx, ty, scale, lines, exclude_rects,
                  report, scanned_fallback=False, spans=()):
     """Only real photos/logos stay pictures. Full-page backgrounds and
@@ -2605,6 +2634,9 @@ def _pptx_images(slide, src, page, tx, ty, scale, lines, exclude_rects,
     pics = panels = skipped = 0
     seen = set()
     for img in page.get_image_info(xrefs=True):
+        if _is_shadow_image(img):
+            skipped += 1
+            continue
         r = pymupdf.Rect(img["bbox"])
         key = (img.get("xref"), round(r.x0), round(r.y0),
                round(r.x1), round(r.y1))
