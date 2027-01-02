@@ -12,8 +12,8 @@ app = Flask(__name__)
 # batch (60 MB of files + multipart overhead). The single-file converter
 # keeps its own 20 MB cap below (OCR memory on the free box); tools that
 # take one file may use the larger cap.
-app.config["MAX_CONTENT_LENGTH"] = 64 * 1024 * 1024
-CONVERT_MAX_BYTES = 20 * 1024 * 1024
+app.config["MAX_CONTENT_LENGTH"] = 128 * 1024 * 1024
+CONVERT_MAX_BYTES = 40 * 1024 * 1024
 
 
 @app.errorhandler(413)

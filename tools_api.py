@@ -234,6 +234,81 @@ _COMPRESS_LEVELS = {  # level -> (target dpi, jpeg quality, label)
 }
 
 
+# ---- Arabic-dev phase: Ghostscript compression + OCR preprocessing ----
+_GS_PRESETS={"low":("/prepress",300),"medium":("/ebook",200),
+             "high":("/screen",130),"extreme":("/screen",80)}
+def _ghostscript_compress(data,level,password=""):
+    """Ghostscript (AGPL, system binary) preset candidate; None if absent."""
+    import shutil,subprocess,tempfile
+    gs=shutil.which("gs")
+    if not gs or password: return None
+    preset,dpi=_GS_PRESETS.get(level,("/ebook",200))
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            src=os.path.join(td,"in.pdf");dst=os.path.join(td,"out.pdf")
+            open(src,"wb").write(data)
+            cmd=[gs,"-sDEVICE=pdfwrite","-dCompatibilityLevel=1.6",
+                 "-dPDFSETTINGS="+preset,"-dNOPAUSE","-dQUIET","-dBATCH",
+                 "-dDownsampleColorImages=true",f"-dColorImageResolution={dpi}",
+                 "-dDownsampleGrayImages=true",f"-dGrayImageResolution={dpi}",
+                 "-dDownsampleMonoImages=true","-dMonoImageResolution=300",
+                 "-dEmbedAllFonts=true","-dSubsetFonts=true",
+                 "-sOutputFile="+dst,src]
+            r=subprocess.run(cmd,capture_output=True,timeout=240)
+            if r.returncode!=0 or not os.path.exists(dst): return None
+            out=open(dst,"rb").read()
+            # validate: opens, same page count
+            d1=pymupdf.open(stream=data,filetype="pdf")
+            d2=pymupdf.open(stream=out,filetype="pdf")
+            ok=d1.page_count==d2.page_count and d2.page_count>0
+            d1.close();d2.close()
+            return out if ok else None
+    except Exception:
+        return None
+
+def _ocr_preprocess_png(png_bytes):
+    """Grayscale+autocontrast+sharpen+upscale small images (Pillow only,
+    no OpenCV dependency) — measurably helps Tesseract Arabic."""
+    try:
+        from PIL import Image,ImageOps,ImageFilter
+        im=Image.open(io.BytesIO(png_bytes)).convert("L")
+        if max(im.size)<1600:
+            f=1600/max(im.size);im=im.resize((int(im.width*f),int(im.height*f)),
+                                             Image.LANCZOS)
+        im=ImageOps.autocontrast(im,cutoff=1)
+        im=im.filter(ImageFilter.UnsharpMask(radius=2,percent=150,threshold=3))
+        buf=io.BytesIO();im.save(buf,"PNG");return buf.getvalue()
+    except Exception:
+        return png_bytes
+
+def _tesseract_words(png_bytes,psm=6):
+    """Tesseract CLI ara+eng TSV -> [(text,x,y,w,h,conf)] or None."""
+    import shutil,subprocess,tempfile,csv
+    exe=shutil.which("tesseract")
+    if not exe: return None
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            img=os.path.join(td,"p.png");open(img,"wb").write(png_bytes)
+            r=subprocess.run([exe,img,"stdout","-l","ara+eng",
+                              "--psm",str(psm),"tsv"],
+                             capture_output=True,timeout=180)
+            if r.returncode!=0: return None
+            rows=list(csv.DictReader(io.StringIO(
+                r.stdout.decode("utf-8","replace")),delimiter="\t",
+                quoting=csv.QUOTE_NONE))
+            out=[]
+            for row in rows:
+                t=(row.get("text") or "").strip()
+                try: conf=float(row.get("conf") or -1)
+                except Exception: conf=-1
+                if t and conf>=30:
+                    out.append((t,int(float(row["left"])),int(float(row["top"])),
+                                int(float(row["width"])),int(float(row["height"])),conf))
+            return out or None
+    except Exception:
+        return None
+
+
 def compress_pdf(data, level="medium", password="", target_mb=""):
     if level not in _COMPRESS_LEVELS:
         raise ToolError("اختر مستوى ضغط صحيحًا")
@@ -279,6 +354,10 @@ def compress_pdf(data, level="medium", password="", target_mb=""):
         except Exception:
             pass
     out = min(candidates, key=len) if candidates else _save(doc)
+    method = "PyMuPDF"
+    gs_out = _ghostscript_compress(data, level, password)
+    if gs_out and len(gs_out) < len(out):
+        out, method = gs_out, "Ghostscript"
     # Never hand back a bigger file pretending it is "compressed".
     if len(out) >= before:
         out, note = data, "الملف مضغوط أصلًا — أعدنا الأصلي كما هو"
@@ -289,7 +368,8 @@ def compress_pdf(data, level="medium", password="", target_mb=""):
         "pages": doc.page_count, "level": level, "note": note,
         "size_before": before, "size_after": len(out),
         "saved_bytes": saved,
-        "saved_percent": round(100 * saved / before, 1) if before else 0}
+        "saved_percent": round(100 * saved / before, 1) if before else 0,
+        "method": method}
 
 
 def rotate_pdf(data, angle=90, pages="", password=""):
@@ -826,6 +906,32 @@ def ocr_searchable_pdf(data, password=""):
         page = doc[p]
         if len(page.get_text().strip()) >= 20:
             continue  # already searchable
+        # Arabic-dev: render 300dpi, preprocess, Tesseract PSM6 word boxes
+        words_cli = None
+        try:
+            pix = page.get_pixmap(dpi=300)
+            words_cli = _tesseract_words(_ocr_preprocess_png(pix.tobytes("png")))
+            if words_cli:
+                sx = page.rect.width / pix.width
+                sy = page.rect.height / pix.height
+                # upscale factor inside preprocess unknown -> scale by ratio
+                # of processed width: recompute from word extents guard
+                tw = pymupdf.TextWriter(page.rect); pw = 0
+                for (t, x, y, w, h, conf) in words_cli:
+                    # words are in processed-image pixels; processed image
+                    # width is max(pix.width,1600) when upscaled
+                    pw_img = max(pix.width, 1600) if max(pix.width,pix.height)<1600 else pix.width
+                    k = page.rect.width / pw_img
+                    tw.append(pymupdf.Point(x*k, (y+h)*k), t, font=font,
+                              fontsize=max(6, h*k),
+                              right_to_left=1 if re.search(r"[\u0600-\u06ff]", t) else 0)
+                    pw += 1
+                if pw:
+                    tw.write_text(page, render_mode=3)
+                    ocr_pages.append(p + 1); words += pw
+                    continue
+        except Exception:
+            pass
         try:
             tp = page.get_textpage_ocr(language="ara+eng", dpi=300,
                                        tessdata=tessdata)
@@ -1444,12 +1550,19 @@ def ocr_image(files):
         page = doc.new_page(width=pix.width * 72 / 200,
                             height=pix.height * 72 / 200)
         page.insert_image(page.rect, stream=data)
+        raw = ""
         try:
-            tp = page.get_textpage_ocr(language="ara+eng", dpi=300,
-                                       tessdata=tessdata)
-            raw = page.get_text("text", textpage=tp)
+            wl = _tesseract_words(_ocr_preprocess_png(data))
+            if wl: raw = " ".join(w[0] for w in wl)
         except Exception:
             raw = ""
+        if not raw:
+            try:
+                tp = page.get_textpage_ocr(language="ara+eng", dpi=300,
+                                           tessdata=tessdata)
+                raw = page.get_text("text", textpage=tp)
+            except Exception:
+                raw = ""
         fixed = "\n".join(fix(l) for l in raw.splitlines() if l.strip())
         chars += len(fixed)
         parts.append(f"--- {name} ---\n{fixed}")
@@ -1520,8 +1633,21 @@ def edit_pdf(data, operations_json="[]", password="", image_files=None):
                     pg.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_PIXELS,
                         graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
                         text=pymupdf.PDF_REDACT_TEXT_REMOVE)
+                    # match original span size/color (edit-existing-text)
+                    span_size, span_color = None, color
+                    try:
+                        for b in pg.get_text("dict")["blocks"]:
+                            for ln in b.get("lines",[]):
+                                for sp in ln.get("spans",[]):
+                                    if find in sp.get("text",""):
+                                        span_size=sp.get("size")
+                                        c=sp.get("color",0)
+                                        span_color=((c>>16&255)/255,(c>>8&255)/255,(c&255)/255)
+                                        break
+                    except Exception: pass
                     for r in hits:
-                        size=max(8,min(42,r.height*.92))
+                        size=max(6,min(96,span_size or r.height*.92))
+                        color=span_color
                         png,tw,th=_text_png(repl or " ",size,color,1)
                         scale=min(1,(r.width*1.35)/max(tw,1))
                         pg.insert_image(pymupdf.Rect(r.x0,r.y0,r.x0+tw*scale,r.y0+th*scale),stream=png,keep_proportion=True,overlay=True)

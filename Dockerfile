@@ -6,7 +6,7 @@ FROM python:3.12-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     tesseract-ocr tesseract-ocr-ara tesseract-ocr-eng \
     libreoffice-writer libreoffice-calc libreoffice-impress \
-    fonts-noto-core fonts-liberation curl \
+    fonts-noto-core fonts-liberation curl ghostscript qpdf \
     && rm -rf /var/lib/apt/lists/*
 # Arabic OCR quality: replace the small tessdata_fast Arabic model with
 # tessdata_best (Apache-2.0) — measurably better on scanned Arabic.

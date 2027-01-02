@@ -6,3 +6,5 @@ libreoffice-calc
 libreoffice-impress
 fonts-noto-core
 fonts-liberation
+ghostscript
+qpdf
