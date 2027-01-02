@@ -2892,6 +2892,118 @@ def _pptx_native_table(slide, g, tx, ty, scale, report):
     report["tables"] += 1
     return shape
 
+def _pptx_flattened_elements(slide, src, page, tx, ty, scale, report):
+    """Flattened slide PDF -> separate editable elements (Mohamed
+    2027-01-02: NOT as image). Navy/plain background shape, yellow
+    blob as native oval, slate panels/frames as native rounded
+    rectangles, photos extracted with alpha as separate pictures,
+    table grid lines as shapes. Text added by caller as text boxes.
+    Returns (pictures, shapes)."""
+    from pptx.util import Emu as PEmu, Pt as PPt
+    from pptx.dml.color import RGBColor as PRGB
+    from pptx.enum.shapes import MSO_SHAPE
+    from PIL import Image as PILImage
+    import collections as _col
+    W,H = page.rect.width, page.rect.height
+    def rgb(h): return PRGB(int(h[0:2],16),int(h[2:4],16),int(h[4:6],16))
+    def shape(kind,r,fill=None,line=None,lw=1.0,name="شكل"):
+        shp=slide.shapes.add_shape(kind,PEmu(int(tx(r.x0)*EMU_PT)),PEmu(int(ty(r.y0)*EMU_PT)),PEmu(int(max(r.width*scale,1)*EMU_PT)),PEmu(int(max(r.height*scale,1)*EMU_PT)))
+        shp.name=name; shp.shadow.inherit=False
+        if fill: shp.fill.solid(); shp.fill.fore_color.rgb=rgb(fill)
+        else: shp.fill.background()
+        if line: shp.line.color.rgb=rgb(line); shp.line.width=PPt(lw)
+        else: shp.line.fill.background()
+        return shp
+    pix=page.get_pixmap(matrix=pymupdf.Matrix(1,1))
+    def sample(x,y):
+        x=max(0,min(pix.width-1,int(x))); y=max(0,min(pix.height-1,int(y)))
+        return "%02X%02X%02X"%pix.pixel(x,y)[:3]
+    bg=sample(8,8)
+    try:
+        slide.background.fill.solid(); slide.background.fill.fore_color.rgb=rgb(bg)
+    except Exception: pass
+    shape(MSO_SHAPE.RECTANGLE,page.rect,fill=bg,name="خلفية")
+    nshape=1; npic=0; seen=set(); panel_rects=[]
+    for img in page.get_image_info(xrefs=True):
+        r=pymupdf.Rect(img["bbox"])
+        if r.width<4 or r.height<4 or r.get_area()>0.9*W*H: continue
+        key=(round(r.x0),round(r.y0),round(r.x1),round(r.y1))
+        if key in seen: continue
+        seen.add(key)
+        if img.get("xref"): continue
+        if r.height<=8 and r.width>30:
+            shape(MSO_SHAPE.RECTANGLE,r,fill="FFD400",name="شريط"); nshape+=1; continue
+        yel=tot=0
+        for yy in range(int(max(0,r.y0))+8,int(min(H,r.y1))-8,10):
+            for xx in range(int(max(0,r.x0))+8,int(min(W,r.x1))-8,10):
+                pr,pg,pb=pix.pixel(xx,yy)[:3]; tot+=1
+                if pr>200 and pg>170 and pb<90: yel+=1
+        if tot and yel/tot>0.10 and r.width>350 and r.height>180:
+            kind=MSO_SHAPE.ROUNDED_RECTANGLE if yel/tot>0.55 else MSO_SHAPE.OVAL
+            shape(kind,r,fill="FFD400",name="شكل أصفر"); nshape+=1; continue
+        if 280<r.width<780 and 80<r.height<480:
+            cols=[sample(r.x0+14,r.y0+14),sample(r.x1-14,r.y0+14),sample(r.x0+14,r.y1-14)]
+            fill=_col.Counter(cols).most_common(1)[0][0]
+            if fill==bg or (int(fill[0:2],16)<25 and int(fill[2:4],16)<25):
+                shape(MSO_SHAPE.ROUNDED_RECTANGLE,r,fill=None,line="FFD400",lw=1.2,name="إطار"); nshape+=1
+            else:
+                shp=shape(MSO_SHAPE.ROUNDED_RECTANGLE,r,fill=fill,name="لوحة")
+                try: shp.adjustments[0]=0.06
+                except Exception: pass
+                nshape+=1; panel_rects.append(r)
+            continue
+        if r.width>=780 and r.height>=300:
+            cols=[sample(r.x0+16,r.y0+16),sample((r.x0+r.x1)/2,r.y0+16)]
+            if any(c==bg or int(c[0:2],16)<30 for c in cols):
+                shape(MSO_SHAPE.ROUNDED_RECTANGLE,r,fill=None,line="FFD400",lw=1.2,name="إطار كبير"); nshape+=1
+            continue
+    for dr in page.get_drawings():
+        r=dr["rect"]
+        if r.width<20 and r.height<20: continue
+        if any(abs(r.x0-q.x0)<8 and abs(r.y0-q.y0)<8 for q in panel_rects): continue
+        fill=dr.get("fill"); col=dr.get("color")
+        if col and (r.width<4 or r.height<4) and max(r.width,r.height)>60:
+            rr=pymupdf.Rect(r.x0,r.y0,max(r.x1,r.x0+1.5),max(r.y1,r.y0+1.5))
+            shape(MSO_SHAPE.RECTANGLE,rr,fill=_rgb_hex(col),name="خط جدول"); nshape+=1; continue
+        if fill and r.width>60 and 20<r.height<90:
+            shape(MSO_SHAPE.RECTANGLE,r,fill=_rgb_hex(fill),name="شكل ملون"); nshape+=1
+        elif col and r.width>200 and r.height>80:
+            fillc=sample(r.x0+14,r.y0+14)
+            if fillc!=bg:
+                shp=shape(MSO_SHAPE.ROUNDED_RECTANGLE,r,fill=fillc,name="لوحة")
+                try: shp.adjustments[0]=0.06
+                except Exception: pass
+                nshape+=1; panel_rects.append(r)
+    seen=set()
+    for img in page.get_image_info(xrefs=True):
+        xref=img.get("xref") or 0
+        if not xref: continue
+        r=pymupdf.Rect(img["bbox"]); clip=r&page.rect
+        if clip.width<40 or clip.height<40: continue
+        if img.get("width",0)<=4 or img.get("height",0)<=4: continue
+        key=(xref,round(r.x0),round(r.y0))
+        if key in seen: continue
+        seen.add(key)
+        try:
+            info=src.extract_image(xref)
+            im=PILImage.open(io.BytesIO(info["image"])).convert("RGBA")
+            if info.get("smask"):
+                mask=pymupdf.Pixmap(src,info["smask"])
+                m=PILImage.open(io.BytesIO(mask.tobytes("png"))).convert("L").resize(im.size)
+                im.putalpha(m)
+            box=(int((clip.x0-r.x0)/r.width*im.width),int((clip.y0-r.y0)/r.height*im.height),int((clip.x1-r.x0)/r.width*im.width),int((clip.y1-r.y0)/r.height*im.height))
+            if box[2]-box[0]<10 or box[3]-box[1]<10: continue
+            im=im.crop(box)
+            if img.get("transform",(1,))[0]<0: im=im.transpose(PILImage.FLIP_LEFT_RIGHT)
+            if im.width>900: im=im.resize((900,int(im.height*900/im.width)))
+            buf=io.BytesIO(); im.save(buf,"PNG")
+            pic=slide.shapes.add_picture(io.BytesIO(buf.getvalue()),PEmu(int(tx(clip.x0)*EMU_PT)),PEmu(int(ty(clip.y0)*EMU_PT)),width=PEmu(int(clip.width*scale*EMU_PT)),height=PEmu(int(clip.height*scale*EMU_PT)))
+            pic.name="صورة"; npic+=1
+        except Exception:
+            report["skipped_images"]=report.get("skipped_images",0)+1
+    return npic, nshape
+
+
 def convert_pptx(pdf_bytes, password="", pages="", mode="design"):
     """Native grouped PowerPoint for BOTH modes: slide background +
     native shapes + real photos only + native tables + one grouped
@@ -2951,8 +3063,10 @@ def convert_pptx(pdf_bytes, password="", pages="", mode="design"):
             _pg.fill.solid(); _pg.fill.fore_color.rgb=PRGB(255,255,255); _pg.line.fill.background(); _pg.shadow.inherit=False
         scanned_fallback = (not spans
                             and len(page.get_text().strip()) < 20)
-        grid = None if (is_ocr or scanned_fallback or _is_flattened(page)) else \
+        grid = None if (is_ocr or scanned_fallback) else \
             (_any_grid(page, spans) or _prune_grid(_pptx_cell_grid(page, spans)))
+        if grid and _is_flattened(page) and len(grid.get("ys",[]))<=10:
+            grid = None  # merged-cell table: shapes+text stay faithful
         tables = []
         if not grid and not is_ocr and not scanned_fallback and not _is_flattened(page):
             try:
@@ -2972,21 +3086,12 @@ def convert_pptx(pdf_bytes, password="", pages="", mode="design"):
                 separators.append((r.x0, (r.y0+r.y1)/2, r.x1))
         groups = _group_lines(lines, separators)
         if _is_flattened(page) and not scanned_fallback:
-            # Design already complete in the full-page raster: one
-            # text-free background + native editable text only. Adding
-            # panel/photo images or vector shapes again duplicates them.
-            grid = None; tables = []
-            try:
-                data = _text_free_clip(page, page.rect, spans,
-                                       min(1.5, 1920/max(page.rect.width,1)))
-                pic = slide.shapes.add_picture(
-                    io.BytesIO(data), PEmu(int(tx(0)*EMU_PT)),
-                    PEmu(int(ty(0)*EMU_PT)),
-                    width=PEmu(int(page.rect.width*scale*EMU_PT)),
-                    height=PEmu(int(page.rect.height*scale*EMU_PT)))
-                pic.name = "خلفية"; pics, panels, n_shapes = 1, 0, 0
-            except Exception:
-                pics, panels, n_shapes = 0, 0, 0
+            # Editable elements, NOT a full-page image (Mohamed
+            # 2027-01-02): background/panels/yellow shapes native,
+            # photos separate pictures, text native boxes below.
+            pics, n_shapes = _pptx_flattened_elements(
+                slide, src, page, tx, ty, scale, report)
+            panels = 0
         else:
             n_shapes = _pptx_native_shapes(slide, page, tx, ty, scale,
                                            exclude, report, lines)
